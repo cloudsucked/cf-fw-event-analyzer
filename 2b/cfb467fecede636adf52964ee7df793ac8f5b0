@@ -1,0 +1,221 @@
+.gitignore
+  s_2229823eb8b980::t_8cc881d5362000 1-29
+config/basin/firewall_events.schema.json
+  s_2229823eb8b980::t_f435f186cd821c 1-44
+config/basin/firewall_fanout.sql
+  s_2229823eb8b980::t_981d89a131b70d 1-33
+config/basin/http_requests.schema.json
+  s_2229823eb8b980::t_185c835e82ff45 1-39
+config/canaries/custom-rules.yaml
+  s_2229823eb8b980::t_d451bdd0d068d6 1-187
+config/canaries/ratelimit-rules.yaml
+  s_2229823eb8b980::t_ae06913dc7a5e1 1-92
+config/judges/ensemble.yaml
+  s_2229823eb8b980::t_2a527951562b98 1-91
+config/judges/priors.yaml
+  s_2229823eb8b980::t_7a249c258a59a2 1-35
+db/migrations/0001_init.sql
+  s_2229823eb8b980::t_d118d67eb38697 1-144
+db/migrations/0002_managed_rulesets_owasp.sql
+  s_2229823eb8b980::t_8e796d40550059 1-20
+db/migrations/0004_worker_errors.sql
+  s_2229823eb8b980::t_84a8aed317d528 1-22
+db/migrations/0005_request_properties.sql
+  s_2229823eb8b980::t_ee736a28c77739 1-14
+deployments/organization.example.yaml
+  s_2229823eb8b980::t_60a27096e03bff 1-71
+deployments/poc.example.yaml
+  s_2229823eb8b980::t_9bac2403a4f153 1-50
+onboarding/logpush/firewall-events.json
+  s_2229823eb8b980::t_3d1a2aeebf9620 1-44
+onboarding/logpush/http-requests-security.json
+  s_2229823eb8b980::t_f1c499ddd6d318 1-48
+onboarding/onboard.env.example
+  s_2229823eb8b980::t_f6ab95d8d279a7 1-28
+onboarding/rulesets/canary-custom-rules.json
+  s_2229823eb8b980::t_041deddfaeed3b 1-102
+onboarding/rulesets/canary-rate-limit-rules.json
+  s_2229823eb8b980::t_492e7afa1c60b0 1-93
+onboarding/terraform/main.tf
+  s_2229823eb8b980::t_12d7efd82b6a1b 1-188
+onboarding/terraform/terraform.tfvars.example
+  s_2229823eb8b980::t_d0c3faf71cdf4c 1-12
+onboarding/terraform/variables.tf
+  s_2229823eb8b980::t_70e05185863de2 1-51
+onboarding/verify.sh
+  s_2229823eb8b980::t_3ad6aae33487eb 1-96
+package-lock.json
+  s_2229823eb8b980::t_56b59d79995ecb 1-3433
+package.json
+  s_2229823eb8b980::t_9c9e5c22ab5a33 1-24
+packages/admin-dashboard/cloudflare.config.ts
+  s_2229823eb8b980::t_1f29012aef22ba 1-58
+packages/admin-dashboard/index.html
+  s_2229823eb8b980::t_1c66dd5fe988c0 1-13
+packages/admin-dashboard/package.json
+  s_2229823eb8b980::t_182dd3ba4517e9 1-30
+packages/admin-dashboard/public/favicon.svg
+  s_2229823eb8b980::t_472594a153bfeb 1-6
+packages/admin-dashboard/src/client/main.tsx
+  s_2229823eb8b980::t_69a45869cbb804 1-10
+packages/admin-dashboard/src/client/styles.css
+  s_2229823eb8b980::t_5acfff4d0c4f1b 1-481
+packages/admin-dashboard/src/worker/access-auth.ts
+  s_2229823eb8b980::t_37b047f14fe8aa 1-203
+packages/admin-dashboard/src/worker/env.ts
+  s_2229823eb8b980::t_4d2049a0341e9a 1-29
+packages/admin-dashboard/src/worker/telemetry.ts
+  s_2229823eb8b980::t_bfb08e7fdef8f3 1-1846
+packages/admin-dashboard/src/worker/zip.ts
+  s_2229823eb8b980::t_bd08fa0cfc71bf 1-129
+packages/admin-dashboard/test/admin.test.ts
+  s_2229823eb8b980::t_90598874946410 1-159
+packages/admin-dashboard/tsconfig.json
+  s_2229823eb8b980::t_da9309a83fecfb 1-16
+packages/admin-dashboard/vite.config.ts
+  s_2229823eb8b980::t_aa8b1094941a5c 1-12
+packages/admin-dashboard/vitest.config.ts
+  s_2229823eb8b980::t_435694f0b83442 1-7
+packages/cost-calculator/cloudflare.config.ts
+  s_2229823eb8b980::t_a7a64346dd946e 1-14
+packages/cost-calculator/index.html
+  s_2229823eb8b980::t_365b525c26ffbf 1-13
+packages/cost-calculator/package.json
+  s_2229823eb8b980::t_b6ce69bbb53d71 1-28
+packages/cost-calculator/public/favicon.svg
+  s_2229823eb8b980::t_7155f353a3af7b 1-7
+packages/cost-calculator/src/components/CostBreakdownTable.tsx
+  s_2229823eb8b980::t_7078d83d1cddaf 1-81
+packages/cost-calculator/src/components/ExportPanel.tsx
+  s_2229823eb8b980::t_a9a74bf635222f 1-88
+packages/cost-calculator/src/components/InputControls.tsx
+  s_2229823eb8b980::t_35a16d6f5136e8 1-419
+packages/cost-calculator/src/components/OptimizationToggles.tsx
+  s_2229823eb8b980::t_6a0557bbdb5ce9 1-117
+packages/cost-calculator/src/components/PresetBar.tsx
+  s_2229823eb8b980::t_4ef907b1653c3b 1-32
+packages/cost-calculator/src/components/SummaryCards.tsx
+  s_2229823eb8b980::t_3c369c5f9e17f3 1-64
+packages/cost-calculator/src/main.tsx
+  s_2229823eb8b980::t_abff6ffb548af4 1-10
+packages/cost-calculator/src/model/engine.ts
+  s_2229823eb8b980::t_44ac2a1f557e9a 1-826
+packages/cost-calculator/src/model/rates.ts
+  s_2229823eb8b980::t_ed5d4acaaac801 1-174
+packages/cost-calculator/src/model/types.ts
+  s_2229823eb8b980::t_c06f8f0720b999 1-120
+packages/cost-calculator/src/styles.css
+  s_2229823eb8b980::t_4dae30ab704cbd 1-648
+packages/cost-calculator/tsconfig.json
+  s_2229823eb8b980::t_1a86a5e2e42cfd 1-17
+packages/cost-calculator/vite.config.ts
+  s_2229823eb8b980::t_299faee74dee72 1-9
+packages/dashboard/cloudflare.config.ts
+  s_2229823eb8b980::t_44df79558d50cc 1-45
+packages/dashboard/index.html
+  s_2229823eb8b980::t_d039c846fbf0f8 1-13
+packages/dashboard/package.json
+  s_2229823eb8b980::t_c7cd064bf70e1c 1-30
+packages/dashboard/public/favicon.svg
+  s_2229823eb8b980::t_a3ceb6854b3305 1-11
+packages/dashboard/src/client/App.tsx
+  s_2229823eb8b980::t_a0eee50539d676 1-1636
+packages/dashboard/src/client/main.tsx
+  s_2229823eb8b980::t_6a1b50a3f635cd 1-10
+packages/dashboard/src/client/styles.css
+  s_2229823eb8b980::t_d890e1c6abb6d1 1-638
+packages/dashboard/src/client/types.ts
+  s_2229823eb8b980::t_17fb45ee61bc47 1-154
+packages/dashboard/src/worker/access-auth.ts
+  s_2229823eb8b980::t_8af79abc57796c 1-216
+packages/dashboard/src/worker/collapse.ts
+  s_2229823eb8b980::t_43e6c98a457a69 1-237
+packages/dashboard/src/worker/env.ts
+  s_2229823eb8b980::t_320addf2bcba7f 1-26
+packages/dashboard/src/worker/index.ts
+  s_2229823eb8b980::t_6366eb07395afd 1-604
+packages/dashboard/src/worker/sql-guard.ts
+  s_2229823eb8b980::t_2a233584b2d382 1-59
+packages/dashboard/tsconfig.json
+  s_2229823eb8b980::t_0254dc1f5cbaca 1-16
+packages/dashboard/vite.config.ts
+  s_2229823eb8b980::t_7a0fe2b35aafab 1-7
+packages/dashboard/vitest.config.ts
+  s_2229823eb8b980::t_00341c0cb02ee5 1-7
+packages/ingest-worker/cloudflare.config.ts
+  s_2229823eb8b980::t_a8a8d917b2b9c4 1-48
+packages/ingest-worker/package.json
+  s_2229823eb8b980::t_db26cb8141a629 1-24
+packages/ingest-worker/src/env.ts
+  s_2229823eb8b980::t_bdd11221b05192 1-19
+packages/ingest-worker/src/index.ts
+  s_2229823eb8b980::t_b4053fc2bfd9e0 1-628
+packages/ingest-worker/src/transform.ts
+  s_2229823eb8b980::t_a8a9d3e1867d78 1-572
+packages/ingest-worker/test/ingest.test.ts
+  s_2229823eb8b980::t_fe879981cf93b6 1-385
+packages/ingest-worker/tsconfig.json
+  s_2229823eb8b980::t_af68cfb86806ba 1-15
+packages/ingest-worker/vite.config.ts
+  s_2229823eb8b980::t_26a290a106325c 1-6
+packages/judge-engine/cloudflare.config.ts
+  s_2229823eb8b980::t_d04ee6b5f0ca1b 1-69
+packages/judge-engine/package.json
+  s_2229823eb8b980::t_dbee644f88e63a 1-24
+packages/judge-engine/src/bayesian.ts
+  s_2229823eb8b980::t_d12ebb447720e7 1-332
+packages/judge-engine/src/cluster.ts
+  s_2229823eb8b980::t_d1af54fec7a26b 1-488
+packages/judge-engine/src/env.ts
+  s_2229823eb8b980::t_788f621d14478f 1-26
+packages/judge-engine/src/index.ts
+  s_2229823eb8b980::t_8a7defae80cc0e 1-139
+packages/judge-engine/src/judges/ai-judge.ts
+  s_2229823eb8b980::t_33c9eabb3359c0 1-313
+packages/judge-engine/src/judges/deterministic.ts
+  s_2229823eb8b980::t_e2ba2f77ff91e6 1-516
+packages/judge-engine/src/workflows/cve-feed-sync.ts
+  s_2229823eb8b980::t_d61b89f4f0ea23 1-191
+packages/judge-engine/test/judge.test.ts
+  s_2229823eb8b980::t_fc68a855773609 1-416
+packages/judge-engine/tsconfig.json
+  s_2229823eb8b980::t_908681ffdf09e6 1-15
+packages/judge-engine/vite.config.ts
+  s_2229823eb8b980::t_c577d5975cdf3c 1-6
+packages/judge-engine/vitest.config.ts
+  s_2229823eb8b980::t_11d9c38cc353d4 1-7
+packages/shared/package.json
+  s_2229823eb8b980::t_8fbf291f28c871 1-25
+packages/shared/src/hpke.ts
+  s_2229823eb8b980::t_ceb0df03f5af60 1-175
+packages/shared/src/index.ts
+  s_2229823eb8b980::t_dc4ce6ee9ef576 1-5
+packages/shared/src/normalize.ts
+  s_2229823eb8b980::t_26ce76c9a0d09a 1-185
+packages/shared/src/owasp.ts
+  s_2229823eb8b980::t_3d3f2b554384f4 1-109
+packages/shared/src/worker-errors.ts
+  s_2229823eb8b980::t_fe4f1e241e64ed 1-94
+packages/shared/test/shared.test.ts
+  s_2229823eb8b980::t_f5810b41928fc0 1-155
+packages/shared/tsconfig.json
+  s_2229823eb8b980::t_1b9d52ea445355 1-14
+scripts/onboard-account.sh
+  s_2229823eb8b980::t_883688ec85daa6 1-285
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "2bcfb467fecede636adf52964ee7df793ac8f5b0",
+  "prompts": {},
+  "sessions": {
+    "s_2229823eb8b980": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_de9e5f2b4ffeTr3ao5uIZyOGg4",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "Nico van Niekerk <nico@cloudflare.com>"
+    }
+  }
+}
