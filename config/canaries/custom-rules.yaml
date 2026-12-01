@@ -1,0 +1,187 @@
+# Account-Level Canary Custom Ruleset (phase: http_request_firewall_custom)
+# All rules use action = "log" (non-terminating) so traffic still reaches
+# WAF Attack Score & Managed Rulesets.
+# Rules with `requires_entitlement` are omitted for source accounts lacking that flag.
+
+phase: http_request_firewall_custom
+ruleset_name: "WAF Analyzer — Canary Custom Rules"
+deploy_expression: 'cf.zone.plan eq "ENT"'
+
+rules:
+  - ref: "canary:recon:sensitive_dot_and_vcs:crit"
+    description: "Canary: VCS, .env, cloud keys, and backup file probes"
+    action: "log"
+    category: "recon"
+    severity: "crit"
+    expression: >-
+      (http.request.uri.path contains "/.env" or
+       http.request.uri.path contains "/.git/" or
+       http.request.uri.path contains "/.svn/" or
+       http.request.uri.path contains "/.aws/" or
+       http.request.uri.path contains "/.ssh/" or
+       ends_with(lower(http.request.uri.path), ".sql") or
+       ends_with(lower(http.request.uri.path), ".bak") or
+       ends_with(lower(http.request.uri.path), ".old") or
+       ends_with(lower(http.request.uri.path), ".swp"))
+
+  - ref: "canary:recon:framework_debug_and_admin_probes:high"
+    description: "Canary: Common framework debug/admin exploit probes"
+    action: "log"
+    category: "recon"
+    severity: "high"
+    expression: >-
+      (lower(http.request.uri.path) in {
+        "/phpinfo.php" "/info.php" "/server-status" "/server-info"
+        "/actuator/env" "/actuator/heapdump" "/actuator/mappings"
+        "/_profiler/phpinfo" "/telescope/requests" "/debug/pprof"
+        "/wp-config.php" "/xmlrpc.php"
+        "/vendor/phpunit/phpunit/src/util/php/eval-stdin.php"
+      })
+
+  - ref: "canary:scanner:known_offensive_ua_or_headers:high"
+    description: "Canary: Known offensive scanner user agents and headers"
+    action: "log"
+    category: "scanner"
+    severity: "high"
+    expression: >-
+      (lower(http.user_agent) contains "sqlmap" or
+       lower(http.user_agent) contains "nuclei" or
+       lower(http.user_agent) contains "nikto" or
+       lower(http.user_agent) contains "dirbuster" or
+       lower(http.user_agent) contains "gobuster" or
+       lower(http.user_agent) contains "ffuf" or
+       lower(http.user_agent) contains "wfuzz" or
+       lower(http.user_agent) contains "nmap" or
+       lower(http.user_agent) contains "masscan" or
+       lower(http.user_agent) contains "zgrab" or
+       any(lower(http.request.headers.names[*])[*] in {"x-scanner" "acunetix-product" "x-nessus"}))
+
+  - ref: "canary:scanner:protocol_and_header_anomalies:med"
+    description: "Canary: Raw-socket / malformed client header anomalies"
+    action: "log"
+    category: "scanner"
+    severity: "med"
+    expression: >-
+      (http.user_agent eq "" or
+       (not http.request.version in {"HTTP/2" "HTTP/3"} and not any(lower(http.request.headers.names[*])[*] == "accept")) or
+       http.host matches r"^[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]+)?$")
+
+  - ref: "canary:scanner:unusual_http_methods:med"
+    description: "Canary: Unusual / WebDAV / verb-tampering HTTP methods"
+    action: "log"
+    category: "scanner"
+    severity: "med"
+    expression: >-
+      not http.request.method in {"GET" "POST" "PUT" "PATCH" "DELETE" "HEAD" "OPTIONS"}
+
+  - ref: "canary:evasion:spoofed_forwarding_headers_internal_ip:high"
+    description: "Canary: RFC1918/metadata IPs in forwarding headers or URL rewrite headers"
+    action: "log"
+    category: "evasion"
+    severity: "high"
+    expression: >-
+      (any(lower(http.request.headers["x-forwarded-for"][*])[*] matches
+        r"(127\.0\.0\.1|169\.254\.169\.254|10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|localhost)") or
+       len(http.request.headers["x-original-url"]) > 0 or
+       len(http.request.headers["x-rewrite-url"]) > 0)
+
+  - ref: "canary:evasion:traversal_and_double_encoding:crit"
+    description: "Canary: Explicit path traversal, semicolon bypass, null bytes, or double URL-encoding"
+    action: "log"
+    category: "evasion"
+    severity: "crit"
+    expression: >-
+      (lower(raw.http.request.uri) contains "%00" or
+       lower(raw.http.request.uri) matches "%25(00|20|22|27|2e|2f|3c|3e|5c)" or
+       lower(raw.http.request.uri.path) contains "..%2f" or
+       lower(raw.http.request.uri.path) contains "..%5c" or
+       lower(raw.http.request.uri.path) contains "%2e%2e" or
+       raw.http.request.uri.path contains "..;/" or
+       raw.http.request.uri.path contains "/;/")
+
+  - ref: "canary:evasion:encoded_slash_in_path:med"
+    description: "Canary: Single-encoded %2f or %5c in raw URI path (RFC 3986 origin mismatch)"
+    action: "log"
+    category: "evasion"
+    severity: "med"
+    expression: >-
+      (lower(raw.http.request.uri.path) contains "%2f" or
+       lower(raw.http.request.uri.path) contains "%5c")
+
+  - ref: "canary:intel:leaked_credentials:high"
+    description: "Canary: Request contains leaked credentials from breach corpus"
+    action: "log"
+    category: "intel"
+    severity: "high"
+    requires_entitlement: "leaked_credentials"
+    expression: >-
+      cf.waf.credential_check.username_and_password_leaked or
+      cf.waf.credential_check.password_leaked
+
+  - ref: "canary:ml:waf_attack_score_fuzzing:high"
+    description: "Canary: Severe ML WAF Attack Score (<=20) for cross-request fuzzing correlation"
+    action: "log"
+    category: "ml"
+    severity: "high"
+    expression: >-
+      cf.waf.score gt 0 and cf.waf.score le 20
+
+  - ref: "canary:bot:automated_unverified_mutation:med"
+    description: "Canary: Definite automated unverified bot performing state-changing request"
+    action: "log"
+    category: "bot"
+    severity: "med"
+    requires_entitlement: "bot_management"
+    expression: >-
+      cf.bot_management.score eq 1 and
+      not cf.bot_management.verified_bot and
+      http.request.method in {"POST" "PUT" "PATCH" "DELETE"}
+
+  - ref: "canary:ioc:malware_and_botnet_c2:crit"
+    description: "Canary: Source IP in Cloudflare Managed Malware or Botnet C2 list"
+    action: "log"
+    category: "ioc"
+    severity: "crit"
+    requires_entitlement: "advanced_managed_lists"
+    expression: >-
+      ip.src in $cf.malware or ip.src in $cf.botnetcc
+
+  - ref: "canary:ioc:cloudforce_one_recent_waf_attacker:high"
+    description: "Canary: Source IP flagged in Cloudforce One WAF threat intel (past 7 days)"
+    action: "log"
+    category: "ioc"
+    severity: "high"
+    requires_entitlement: "cloudforce_one_intel"
+    expression: >-
+      any(cf.intel.ip.datasets[*] == "waf") or len(cf.intel.ip.attacker_names) > 0
+
+  - ref: "canary:ioc:open_proxies_and_anonymizers:low"
+    description: "Canary: Source IP in Cloudflare Open Proxies list"
+    action: "log"
+    category: "ioc"
+    severity: "low"
+    expression: >-
+      ip.src in $cf.open_proxies
+
+  - ref: "canary:cve:header_and_middleware_exploits:crit"
+    description: "Canary: Rolling KEV/CVE header & middleware exploit signatures"
+    action: "log"
+    category: "cve"
+    severity: "crit"
+    expression: >-
+      (len(http.request.headers["x-middleware-subrequest"]) > 0 or
+       any(lower(http.request.headers.values[*])[*] contains "${jndi:") or
+       any(http.request.headers.values[*] contains "() { :; };"))
+
+  - ref: "canary:cve:rce_and_appliance_kev_paths:crit"
+    description: "Canary: Rolling KEV/CVE RCE & appliance URI/query exploit probes"
+    action: "log"
+    category: "cve"
+    severity: "crit"
+    expression: >-
+      (lower(raw.http.request.uri.query) contains "%ad" or
+       (http.request.uri.path contains "/@fs/" and lower(raw.http.request.uri.query) matches "(^|&)(raw|import|inline|url)") or
+       http.request.uri.path contains "/dana-na/" or
+       http.request.uri.path contains "/ssl-vpn/hipreport.esp" or
+       http.request.uri.path contains "/webui/logoutconfirm.html" or
+       http.request.uri.path contains "/_layouts/15/ToolPane.aspx")

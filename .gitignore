@@ -1,0 +1,29 @@
+# Dependencies & builds
+node_modules/
+dist/
+build/
+coverage/
+
+# Cloudflare CLI / Wrangler / local state
+.cloudflare/
+.wrangler/
+.generated/
+
+# Secrets & environment overrides
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+onboard.env
+
+# Terraform (when added later)
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+!*.tfvars.example
+
+# OS / Editor
+.DS_Store
+*.log

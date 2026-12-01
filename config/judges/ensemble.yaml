@@ -1,0 +1,91 @@
+# Bayesian Log-Odds Ensemble Configuration
+# See docs/ARCHITECTURE.md Section 7.3 for full mathematical specification.
+
+evidence_groups:
+  - id: 1
+    name: attack_score
+    judges: ["attack_score"]
+    llr_cap: [-2.0, 2.5]
+    coverage_weight: 0.20
+
+  - id: 2
+    name: payload_semantics
+    judges: ["payload_heuristic", "workers_ai"]
+    combination: "interpolate_when_llm_ran"
+    llm_interpolation:
+      heuristic_weight: 0.35
+      llm_weight: 0.65
+    llr_cap: [-2.5, 3.2]
+    coverage_weight: 0.25
+
+  - id: 3
+    name: client_authenticity
+    judges: ["bot_fingerprint"]
+    llr_cap: [-2.0, 2.0]
+    coverage_weight: 0.15
+
+  - id: 4
+    name: canary_reputation
+    judges: ["canary_reputation"]
+    llr_cap: [-0.2, 3.8]
+    coverage_weight: 0.15
+    canary_severity_weights:
+      crit: 1.6
+      high: 1.1
+      med: 0.5
+      low: 0.25
+    multi_zone_spread_bonus:
+      min_distinct_zones_1h: 5
+      llr_bonus: 1.2
+    zero_canary_floor: -0.15
+
+  - id: 5
+    name: cve_intel
+    judges: ["cve_intel"]
+    llr_cap: [0.0, 3.5]
+    coverage_weight: 0.10
+
+  - id: 6
+    name: population_consensus
+    judges: ["population_baseline"]
+    llr_cap: [-3.5, 2.2]
+    coverage_weight: 0.15
+    fp_regime:
+      min_unique_ips: 15
+      min_unique_asns: 4
+      min_median_bot_score: 70
+      min_median_waf_score: 60
+      max_canary_ip_ratio: 0.05
+      max_ip_to_ja4_ratio: 15
+    botnet_regime:
+      min_unique_ips: 30
+      max_median_bot_score: 30
+      min_ip_to_ja4_ratio: 20
+
+workers_ai_gate:
+  require_decrypted_payload: true
+  uncertain_p_min: 0.20
+  uncertain_p_max: 0.80
+  min_conflict_kappa: 0.45
+
+# Ordered evaluation precedence (first matching rule wins):
+#   1. If conflict_kappa >= 0.55                        -> NEEDS_REVIEW
+#   2. If p >= 0.85 and confidence >= 0.55              -> TRUE_POSITIVE
+#   3. If p >= 0.65 (including p >= 0.85 w/ low conf)   -> LIKELY_TP
+#   4. If p <= 0.15 and llr_cve_intel > 0               -> NEEDS_REVIEW (CVE conflict guard)
+#   5. If p <= 0.15 and confidence >= 0.70              -> FALSE_POSITIVE
+#   6. If p <= 0.35 (including p <= 0.15 w/ low conf)   -> LIKELY_FP
+#   7. Otherwise (0.35 < p < 0.65)                      -> NEEDS_REVIEW
+verdict_thresholds:
+  conflict_kappa_override: 0.55
+  true_positive:
+    min_p: 0.85
+    min_confidence: 0.55
+  likely_tp:
+    min_p: 0.65
+  false_positive:
+    max_p: 0.15
+    min_confidence: 0.70
+    require_zero_cve_llr: true
+  likely_fp:
+    max_p: 0.35

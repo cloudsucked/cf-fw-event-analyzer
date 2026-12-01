@@ -1,0 +1,92 @@
+# Account-Level Canary Rate Limiting Ruleset (phase: http_ratelimit)
+# All rules use action = "log" (non-terminating).
+# Reminder: When `counting_expression` is specified, Cloudflare does NOT implicitly
+# AND it with `expression` — scope predicates are explicitly repeated.
+
+phase: http_ratelimit
+ruleset_name: "WAF Analyzer — Canary Rate Limiting Rules"
+deploy_expression: 'cf.zone.plan eq "ENT"'
+
+rules:
+  - ref: "canary:ratelimit:404_dir_busting:high"
+    description: "Canary RL: >25 HTTP 404 responses/min per IP+host (directory busting)"
+    action: "log"
+    category: "ratelimit"
+    severity: "high"
+    expression: 'http.request.method in {"GET" "HEAD" "POST"}'
+    ratelimit:
+      characteristics: ["cf.colo.id", "ip.src", "http.host"]
+      counting_expression: 'http.request.method in {"GET" "HEAD" "POST"} and http.response.code eq 404'
+      period: 60
+      requests_per_period: 25
+      mitigation_timeout: 60
+      requests_to_origin: false
+
+  - ref: "canary:ratelimit:403_waf_probing:high"
+    description: "Canary RL: >10 HTTP 403 responses/min per IP (iterative WAF bypass probing)"
+    action: "log"
+    category: "ratelimit"
+    severity: "high"
+    expression: "true"
+    ratelimit:
+      characteristics: ["cf.colo.id", "ip.src"]
+      counting_expression: "http.response.code eq 403"
+      period: 60
+      requests_per_period: 10
+      mitigation_timeout: 60
+      requests_to_origin: false
+
+  - ref: "canary:ratelimit:auth_401_stuffing:high"
+    description: "Canary RL: >15 POST 401/429 responses/min per IP+host (credential stuffing)"
+    action: "log"
+    category: "ratelimit"
+    severity: "high"
+    expression: 'http.request.method eq "POST"'
+    ratelimit:
+      characteristics: ["cf.colo.id", "ip.src", "http.host"]
+      counting_expression: 'http.request.method eq "POST" and http.response.code in {401 429}'
+      period: 60
+      requests_per_period: 15
+      mitigation_timeout: 60
+      requests_to_origin: false
+
+  - ref: "canary:ratelimit:low_waf_score_velocity:crit"
+    description: "Canary RL: >8 requests/min with WAF Attack Score <=40 per IP (active fuzzing)"
+    action: "log"
+    category: "ratelimit"
+    severity: "crit"
+    expression: "cf.waf.score gt 0 and cf.waf.score le 40"
+    ratelimit:
+      characteristics: ["cf.colo.id", "ip.src"]
+      period: 60
+      requests_per_period: 8
+      mitigation_timeout: 60
+      requests_to_origin: false
+
+  - ref: "canary:ratelimit:ja4_proxy_rotation_fuzzing:crit"
+    description: "Canary RL: >20 automated low-WAF-score requests/min sharing one JA4+host (proxy botnet)"
+    action: "log"
+    category: "ratelimit"
+    severity: "crit"
+    requires_entitlement: "bot_management"
+    expression: "cf.waf.score gt 0 and cf.waf.score le 30 and cf.bot_management.score lt 30"
+    ratelimit:
+      characteristics: ["cf.colo.id", "cf.bot_management.ja4", "http.host"]
+      period: 60
+      requests_per_period: 20
+      mitigation_timeout: 60
+      requests_to_origin: false
+
+  - ref: "canary:ratelimit:origin_5xx_induction:med"
+    description: "Canary RL: >10 origin 5xx responses/min per IP+host (error-inducing exploit fuzzing)"
+    action: "log"
+    category: "ratelimit"
+    severity: "med"
+    expression: 'not http.request.method in {"HEAD" "OPTIONS"}'
+    ratelimit:
+      characteristics: ["cf.colo.id", "ip.src", "http.host"]
+      counting_expression: 'not http.request.method in {"HEAD" "OPTIONS"} and http.response.code ge 500 and http.response.code le 504'
+      period: 60
+      requests_per_period: 10
+      mitigation_timeout: 60
+      requests_to_origin: true

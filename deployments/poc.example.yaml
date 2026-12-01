@@ -1,0 +1,50 @@
+# POC / Demo Deployment Manifest — My Org (POC)
+# Zero secrets stored here; private HPKE keys, ingest tokens, and Basin SQL tokens
+# are provisioned via Cloudflare Secrets Store / `cf deploy --secrets-file`.
+
+env: poc-example
+
+central_account:
+  account_id: "<YOUR_CLOUDFLARE_ACCOUNT_ID>"
+  zone_id: "<YOUR_CONTROL_PLANE_ZONE_ID>"
+  base_domain: "example.com"
+  ingest_host: "logpush.example.com"
+  dashboard_host: "analyzer.example.com"
+  r2_bucket: "waf-analyzer-lakehouse"
+  basin_namespace: "waf"
+  d1_database_name: "waf-analyzer-ops"
+  triage_queue_name: "waf-triage-queue"
+
+features:
+  http_filter_mode: "security_first"
+  filter_attack_traffic: true
+  enable_d1_hot_canary_cache: true
+  enable_d1_population_rollup: true
+  workers_ai_model: "@cf/google/gemma-4-26b-a4b-it"
+  iceberg_retention_days: 30
+  basin_roll_interval_seconds: 60
+  workflow_retention: "24 hours"
+  cve_sync_cron: "0 */4 * * *"
+
+judges:
+  enabled:
+    attack_score: true
+    payload_heuristic: true
+    bot_fingerprint: true
+    canary_reputation: true
+    cve_intel: true
+    population_baseline: true
+    workers_ai: true
+  priors_file: "config/judges/priors.yaml"
+  ensemble_file: "config/judges/ensemble.yaml"
+
+source_accounts:
+  - account_id: "<YOUR_CLOUDFLARE_ACCOUNT_ID>"
+    name: "my-org-poc"
+    deploy_canaries: true
+    deploy_logpush: true
+    entitlements:
+      bot_management: true
+      cloudforce_one_intel: false
+      advanced_managed_lists: false
+      leaked_credentials: true

@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/waf-analyzer-deployment.schema.json",
+  "title": "WAF Analyzer Deployment Manifest",
+  "description": "Tool-agnostic deployment specification consumed by cf CLI (cloudflare.config.ts), Terraform, or Wrangler renderers. Contains zero secrets.",
+  "type": "object",
+  "required": ["env", "central_account", "features", "judges", "source_accounts"],
+  "additionalProperties": false,
+  "properties": {
+    "env": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,40}$"
+    },
+    "central_account": {
+      "type": "object",
+      "required": ["account_id", "zone_id", "base_domain", "ingest_host", "dashboard_host", "r2_bucket", "d1_database_name"],
+      "additionalProperties": false,
+      "properties": {
+        "account_id": { "type": "string", "minLength": 16 },
+        "zone_id": { "type": "string", "minLength": 16 },
+        "base_domain": { "type": "string" },
+        "ingest_host": { "type": "string" },
+        "dashboard_host": { "type": "string" },
+        "r2_bucket": { "type": "string" },
+        "basin_namespace": { "type": "string", "default": "waf" },
+        "d1_database_name": { "type": "string" },
+        "triage_queue_name": { "type": "string", "default": "waf-triage-queue" },
+        "access_policy_emails": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "features": {
+      "type": "object",
+      "required": ["http_filter_mode", "enable_d1_hot_canary_cache", "enable_d1_population_rollup", "workers_ai_model"],
+      "additionalProperties": false,
+      "properties": {
+        "http_filter_mode": {
+          "type": "string",
+          "enum": ["security_first", "dynamic_only", "unfiltered"]
+        },
+        "filter_attack_traffic": { "type": "boolean", "default": true },
+        "enable_d1_hot_canary_cache": { "type": "boolean" },
+        "enable_d1_population_rollup": { "type": "boolean" },
+        "workers_ai_model": {
+          "type": "string",
+          "enum": [
+            "@cf/google/gemma-4-26b-a4b-it",
+            "@cf/qwen/qwen3-30b-a3b-fp8",
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+            "disabled"
+          ]
+        },
+        "iceberg_retention_days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30 },
+        "basin_roll_interval_seconds": { "type": "integer", "minimum": 60, "maximum": 300, "default": 60 },
+        "workflow_retention": { "type": "string", "default": "24 hours" },
+        "cve_sync_cron": { "type": "string", "default": "0 */2 * * *" }
+      }
+    },
+    "judges": {
+      "type": "object",
+      "required": ["enabled"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "attack_score": { "type": "boolean" },
+            "payload_heuristic": { "type": "boolean" },
+            "bot_fingerprint": { "type": "boolean" },
+            "canary_reputation": { "type": "boolean" },
+            "cve_intel": { "type": "boolean" },
+            "population_baseline": { "type": "boolean" },
+            "workers_ai": { "type": "boolean" },
+            "org_domain": { "type": "boolean" }
+          }
+        },
+        "priors_file": { "type": "string", "default": "config/judges/priors.yaml" },
+        "ensemble_file": { "type": "string", "default": "config/judges/ensemble.yaml" }
+      }
+    },
+    "source_accounts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["account_id", "name", "deploy_canaries", "entitlements"],
+        "additionalProperties": false,
+        "properties": {
+          "account_id": { "type": "string", "minLength": 16 },
+          "name": { "type": "string" },
+          "deploy_canaries": { "type": "boolean" },
+          "deploy_logpush": { "type": "boolean", "default": true },
+          "entitlements": {
+            "type": "object",
+            "required": ["bot_management", "cloudforce_one_intel", "advanced_managed_lists", "leaked_credentials"],
+            "additionalProperties": false,
+            "properties": {
+              "bot_management": { "type": "boolean" },
+              "cloudforce_one_intel": { "type": "boolean" },
+              "advanced_managed_lists": { "type": "boolean" },
+              "leaked_credentials": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "features": {
+        "properties": {
+          "workers_ai_model": { "const": "disabled" }
+        },
+        "required": ["workers_ai_model"]
+      }
+    },
+    "required": ["features"]
+  },
+  "then": {
+    "properties": {
+      "judges": {
+        "properties": {
+          "enabled": {
+            "properties": {
+              "workers_ai": { "const": false }
+            }
+          }
+        }
+      }
+    }
+  }
+}

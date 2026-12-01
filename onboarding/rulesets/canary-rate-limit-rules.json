@@ -1,0 +1,93 @@
+{
+  "name": "WAF Analyzer — Canary Rate-Limit Rules",
+  "description": "Passive log-only burst, directory busting, WAF probing, credential stuffing, and JA4 fuzzing canary rules",
+  "kind": "custom",
+  "phase": "http_ratelimit",
+  "rules": [
+    {
+      "ref": "canary_ratelimit_404_dir_busting_high",
+      "description": "canary:ratelimit:404_dir_busting:high | >25 HTTP 404/min per IP+host",
+      "action": "log",
+      "enabled": true,
+      "expression": "http.request.method in {\"GET\" \"HEAD\" \"POST\"}",
+      "ratelimit": {
+        "characteristics": ["cf.colo.id", "ip.src", "http.host"],
+        "counting_expression": "http.request.method in {\"GET\" \"HEAD\" \"POST\"} and http.response.code eq 404",
+        "mitigation_timeout": 60,
+        "period": 60,
+        "requests_per_period": 25
+      }
+    },
+    {
+      "ref": "canary_ratelimit_403_waf_probing_high",
+      "description": "canary:ratelimit:403_waf_probing:high | >10 HTTP 403/min per IP",
+      "action": "log",
+      "enabled": true,
+      "expression": "true",
+      "ratelimit": {
+        "characteristics": ["cf.colo.id", "ip.src"],
+        "counting_expression": "http.response.code eq 403",
+        "mitigation_timeout": 60,
+        "period": 60,
+        "requests_per_period": 10
+      }
+    },
+    {
+      "ref": "canary_ratelimit_auth_401_stuffing_high",
+      "description": "canary:ratelimit:auth_401_stuffing:high | >15 POST 401/429/min per IP+host",
+      "action": "log",
+      "enabled": true,
+      "expression": "http.request.method eq \"POST\"",
+      "ratelimit": {
+        "characteristics": ["cf.colo.id", "ip.src", "http.host"],
+        "counting_expression": "http.request.method eq \"POST\" and http.response.code in {401 429}",
+        "mitigation_timeout": 60,
+        "period": 60,
+        "requests_per_period": 15
+      }
+    },
+    {
+      "ref": "canary_ratelimit_low_waf_score_velocity_crit",
+      "description": "canary:ratelimit:low_waf_score_velocity:crit | >8 low WAF score reqs/min per IP",
+      "action": "log",
+      "enabled": true,
+      "entitlement": "waf_attack_score",
+      "expression": "cf.waf.score gt 0 and cf.waf.score le 40",
+      "ratelimit": {
+        "characteristics": ["cf.colo.id", "ip.src"],
+        "mitigation_timeout": 60,
+        "period": 60,
+        "requests_per_period": 8
+      }
+    },
+    {
+      "ref": "canary_ratelimit_ja4_proxy_rotation_fuzzing_crit",
+      "description": "canary:ratelimit:ja4_proxy_rotation_fuzzing:crit | >20 low-score automated reqs/min per JA4+host",
+      "action": "log",
+      "enabled": true,
+      "entitlement": "bot_management",
+      "expression": "cf.waf.score gt 0 and cf.waf.score le 30 and cf.bot_management.score lt 30",
+      "ratelimit": {
+        "characteristics": ["cf.colo.id", "cf.bot_management.ja4", "http.host"],
+        "mitigation_timeout": 60,
+        "period": 60,
+        "requests_per_period": 20
+      }
+    },
+    {
+      "ref": "canary_ratelimit_origin_5xx_induction_med",
+      "description": "canary:ratelimit:origin_5xx_induction:med | >10 origin 5xx/min per IP+host",
+      "action": "log",
+      "enabled": true,
+      "expression": "not http.request.method in {\"HEAD\" \"OPTIONS\"}",
+      "ratelimit": {
+        "characteristics": ["cf.colo.id", "ip.src", "http.host"],
+        "counting_expression": "not http.request.method in {\"HEAD\" \"OPTIONS\"} and http.response.code ge 500 and http.response.code le 504",
+        "mitigation_timeout": 60,
+        "period": 60,
+        "requests_per_period": 10,
+        "requests_to_origin": true
+      }
+    }
+  ]
+}

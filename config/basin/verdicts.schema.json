@@ -1,0 +1,31 @@
+{
+  "fields": [
+    { "name": "event_date",       "type": "string",    "required": true },
+    { "name": "decided_at",       "type": "timestamp", "required": true },
+    { "name": "incident_id",      "type": "string",    "required": true },
+    { "name": "account_id",       "type": "string",    "required": true },
+    { "name": "zone_name",        "type": "string",    "required": true },
+    { "name": "rule_id",          "type": "string",    "required": true },
+    { "name": "path_template",    "type": "string",    "required": true },
+    { "name": "sample_ray_id",    "type": "string",    "required": true },
+    { "name": "client_ip",        "type": "string",    "required": true },
+    { "name": "event_count",      "type": "int64",     "required": true },
+    { "name": "decision_source",  "type": "string",    "required": true },
+    { "name": "verdict",          "type": "string",    "required": true },
+    { "name": "tp_probability",   "type": "float64",   "required": true },
+    { "name": "confidence",       "type": "float64",   "required": true },
+    { "name": "conflict_kappa",   "type": "float64",   "required": true },
+    { "name": "prior_l0",         "type": "float64",   "required": true },
+    { "name": "llr_attack_score", "type": "float64",   "required": false },
+    { "name": "llr_payload",      "type": "float64",   "required": false },
+    { "name": "llr_bot_fp",       "type": "float64",   "required": false },
+    { "name": "llr_canary",       "type": "float64",   "required": false },
+    { "name": "llr_cve_intel",          "type": "float64",   "required": false },
+    { "name": "llr_population",         "type": "float64",   "required": false },
+    { "name": "llr_org_domain",         "type": "float64",   "required": false },
+    { "name": "exposure_risk",          "type": "string",    "required": false },
+    { "name": "analyst_email",          "type": "string",    "required": false },
+    { "name": "override_reason",        "type": "string",    "required": false },
+    { "name": "extra_json",             "type": "string",    "required": false }
+  ]
+}

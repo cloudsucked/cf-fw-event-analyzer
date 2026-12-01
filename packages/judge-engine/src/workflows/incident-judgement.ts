@@ -1,0 +1,400 @@
+import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import type { BasinVerdictRow } from "@firewall-analyzer/shared";
+import {
+  type EnsembleResult,
+  type JudgeSignal,
+  type OverrideHistory,
+  combineSignals,
+  computeEmpiricalBayesPrior,
+  shouldEscalateToTier2Inkling,
+  shouldInvokeTier1Clef,
+} from "../bayesian";
+import type { IncidentWorkflowParams, JudgeEnv } from "../env";
+import { runClefDecisionJudge, runInklingReasoningJudge } from "../judges/ai-judge";
+import {
+  type CanaryIpRecord,
+  type CveIntelRecord,
+  type IncidentRecord,
+  type PopulationBaselineRecord,
+  type RayContextRecord,
+  runAttackScoreJudge,
+  runBotFingerprintJudge,
+  runCanaryReputationJudge,
+  runCveIntelJudge,
+  runPayloadHeuristicJudge,
+  runPopulationBaselineJudge,
+} from "../judges/deterministic";
+
+interface LoadedIncidentContext {
+  incident: IncidentRecord;
+  rayCtx: RayContextRecord | null;
+  canaries: CanaryIpRecord[];
+  baseline: PopulationBaselineRecord | null;
+  cveRows: CveIntelRecord[];
+  overrides: OverrideHistory;
+}
+
+const AI_METRICS_TTL_SECONDS = 7 * 86400; // 7 days
+
+async function recordAiMetric(
+  db: D1Database,
+  tier: "tier1_clef" | "tier2_inkling",
+  model: string,
+  latencyMs: number,
+  signal: JudgeSignal | null,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const bucketMinute = nowIso.slice(0, 16);
+  const expiresAt = Math.floor(Date.now() / 1000) + AI_METRICS_TTL_SECONDS;
+  const ok = signal ? 1 : 0;
+  const err = signal ? 0 : 1;
+  const inputTokens = Number(signal?.evidence?.input_tokens ?? 0) || 0;
+  const outputTokens = Number(signal?.evidence?.output_tokens ?? 0) || 0;
+  const tpVote = signal && signal.llr >= 0.4 ? 1 : 0;
+  const fpVote = signal && signal.llr <= -0.4 ? 1 : 0;
+  const uncVote = signal && signal.llr > -0.4 && signal.llr < 0.4 ? 1 : 0;
+
+  try {
+    await db
+      .prepare(`
+        INSERT INTO ai_metrics_1m (
+          bucket_minute, tier, model, invocations, successes, errors,
+          total_latency_ms, input_tokens, output_tokens,
+          tp_votes, fp_votes, uncertain_votes, last_seen_ts, expires_at
+        ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        ON CONFLICT(bucket_minute, tier, model) DO UPDATE SET
+          invocations = invocations + 1,
+          successes = successes + excluded.successes,
+          errors = errors + excluded.errors,
+          total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+          input_tokens = input_tokens + excluded.input_tokens,
+          output_tokens = output_tokens + excluded.output_tokens,
+          tp_votes = tp_votes + excluded.tp_votes,
+          fp_votes = fp_votes + excluded.fp_votes,
+          uncertain_votes = uncertain_votes + excluded.uncertain_votes,
+          last_seen_ts = excluded.last_seen_ts,
+          expires_at = excluded.expires_at
+      `)
+      .bind(
+        bucketMinute,
+        tier,
+        model,
+        ok,
+        err,
+        Math.max(0, Math.round(latencyMs)),
+        inputTokens,
+        outputTokens,
+        tpVote,
+        fpVote,
+        uncVote,
+        nowIso,
+        expiresAt,
+      )
+      .run();
+  } catch (metricErr) {
+    console.error("ai_metrics_1m upsert failed (non-fatal):", metricErr);
+  }
+}
+
+export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, IncidentWorkflowParams> {
+  async run(event: WorkflowEvent<IncidentWorkflowParams>, step: WorkflowStep): Promise<EnsembleResult | null> {
+    const { incidentId, forceAi = false } = event.payload;
+
+    // Step 1: Load incident + hot D1 enrichment caches (zero Basin SQL scans)
+    const context = await step.do("load-d1-context", async (): Promise<LoadedIncidentContext | null> => {
+      const incident = await this.env.OPS_DB.prepare(
+        `SELECT incident_id, account_id, zone_name, rule_id, ruleset_id, rule_description,
+                action, source, path_template, sample_path, sample_method, sample_host,
+                sample_ray_id, client_ip, client_asn, client_country, user_agent,
+                waf_attack_score, matched_data_decrypted, matched_locations_json, event_count
+         FROM incidents WHERE incident_id = ?1`,
+      )
+        .bind(incidentId)
+        .first<IncidentRecord>();
+
+      if (!incident) return null;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const sevenDaysAgo = new Date(Date.now() - 7 * 86400 * 1000).toISOString().slice(0, 10);
+      const dedupKey = `${incident.account_id}|${incident.zone_name}|${incident.rule_id}|${incident.client_ip}`;
+
+      const [rayByRayId, rayByDedup, canaryRes, baselineRow, cveRes, globalOverrides, zoneOverrides] =
+        await Promise.all([
+          this.env.OPS_DB.prepare(
+            `SELECT bot_score, bot_score_src, bot_detection_ids_json, bot_detection_tags_json,
+                    bot_tags_json, verified_bot_category, ja4, js_detection_passed, mtls_status,
+                    waf_attack_score, edge_response_status, origin_response_status
+             FROM hot_ray_context WHERE ray_id = ?1 LIMIT 1`,
+          )
+            .bind(incident.sample_ray_id)
+            .first<RayContextRecord>(),
+          this.env.OPS_DB.prepare(
+            `SELECT bot_score, bot_score_src, bot_detection_ids_json, bot_detection_tags_json,
+                    bot_tags_json, verified_bot_category, ja4, js_detection_passed, mtls_status,
+                    waf_attack_score, edge_response_status, origin_response_status
+             FROM hot_ray_context WHERE dedup_key = ?1 ORDER BY event_ts DESC LIMIT 1`,
+          )
+            .bind(dedupKey)
+            .first<RayContextRecord>(),
+          this.env.OPS_DB.prepare(
+            `SELECT canary_category, max_severity, hit_count, zones_json, last_rule_ref
+             FROM hot_canary_ips WHERE client_ip = ?1 AND expires_at >= ?2`,
+          )
+            .bind(incident.client_ip, nowSec)
+            .all<CanaryIpRecord>(),
+          this.env.OPS_DB.prepare(
+            `SELECT COALESCE(SUM(event_count), 0) AS total_events_7d,
+                    COALESCE(SUM(distinct_ip_count), 0) AS distinct_ips_7d,
+                    COUNT(*) AS days_seen
+             FROM population_baseline
+             WHERE zone_name = ?1 AND rule_id = ?2 AND path_template = ?3 AND window_day >= ?4`,
+          )
+            .bind(incident.zone_name, incident.rule_id, incident.path_template, sevenDaysAgo)
+            .first<PopulationBaselineRecord>(),
+          this.env.OPS_DB.prepare(
+            `SELECT cve_id, kev_flag, epss_score, cvss_score, waf_rule_ids_json, affected_paths_json, summary
+             FROM cve_intel LIMIT 200`,
+          ).all<CveIntelRecord>(),
+          this.env.OPS_DB.prepare(
+            `SELECT
+               SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp,
+               SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS fp
+             FROM incidents
+             WHERE rule_id = ?1 AND decision_source = 'analyst_override'`,
+          )
+            .bind(incident.rule_id)
+            .first<{ tp: number | null; fp: number | null }>(),
+          this.env.OPS_DB.prepare(
+            `SELECT
+               SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp,
+               SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS fp
+             FROM incidents
+             WHERE zone_name = ?1 AND rule_id = ?2 AND decision_source = 'analyst_override'`,
+          )
+            .bind(incident.zone_name, incident.rule_id)
+            .first<{ tp: number | null; fp: number | null }>(),
+        ]);
+
+      return {
+        incident,
+        rayCtx: rayByRayId ?? rayByDedup ?? null,
+        canaries: canaryRes.results ?? [],
+        baseline: baselineRow ?? null,
+        cveRows: cveRes.results ?? [],
+        overrides: {
+          globalTp: globalOverrides?.tp ?? 0,
+          globalFp: globalOverrides?.fp ?? 0,
+          zoneTp: zoneOverrides?.tp ?? 0,
+          zoneFp: zoneOverrides?.fp ?? 0,
+        },
+      };
+    });
+
+    if (!context) return null;
+
+    // Step 2: Run all 6 deterministic judges + preliminary Bayesian posterior
+    const detResult = (await step.do("run-deterministic-ensemble", async () => {
+      const { priorL0 } = computeEmpiricalBayesPrior(
+        context.incident.ruleset_id,
+        context.incident.rule_description,
+        context.overrides,
+      );
+
+      const s1 = runAttackScoreJudge(context.incident, context.rayCtx);
+      const s2 = runPayloadHeuristicJudge(context.incident);
+      const s3 = runBotFingerprintJudge(context.incident, context.rayCtx);
+      const s4 = runCanaryReputationJudge(context.canaries);
+      const { signal: s5, exposureRisk } = runCveIntelJudge(
+        context.incident,
+        context.rayCtx,
+        context.cveRows,
+      );
+      const s6 = runPopulationBaselineJudge(
+        context.baseline,
+        context.rayCtx,
+        context.canaries.length,
+      );
+
+      return combineSignals(priorL0, [s1, s2, s3, s4, s5, s6], exposureRisk);
+    })) as EnsembleResult;
+
+    // Step 3 (Two-Tier Conditional AI):
+    //   Tier 1: @cf/cloudflare/clef (calibrated decision probabilities, $0 output tokens, prompt-injection proof)
+    //   Tier 2: @cf/thinkingmachines/inkling-2-small (escalated deep reasoning + WAF tuning hint)
+    const hasDecryptedPayload = Boolean(context.incident.matched_data_decrypted);
+    const tier1Model = this.env.AI_TIER1_MODEL ?? "@cf/cloudflare/clef";
+    const tier2Model =
+      this.env.AI_TIER2_MODEL ?? this.env.WORKERS_AI_MODEL ?? "@cf/thinkingmachines/inkling-2-small";
+
+    const aiSignals: JudgeSignal[] = [];
+    let finalResult: EnsembleResult = detResult;
+
+    if (forceAi || shouldInvokeTier1Clef(hasDecryptedPayload, detResult)) {
+      const clefSignal = (await step.do(
+        "run-tier1-clef-decision",
+        {
+          retries: { limit: 2, delay: "2 seconds", backoff: "exponential" },
+          timeout: "25 seconds",
+        },
+        async () => {
+          const startedAt = Date.now();
+          const sig = await runClefDecisionJudge(
+            this.env.AI,
+            tier1Model,
+            context.incident,
+            context.rayCtx,
+            context.canaries,
+          );
+          await recordAiMetric(this.env.OPS_DB, "tier1_clef", tier1Model, Date.now() - startedAt, sig);
+          return sig;
+        },
+      )) as JudgeSignal | null;
+
+      if (clefSignal) {
+        aiSignals.push(clefSignal);
+        finalResult = combineSignals(
+          detResult.priorL0,
+          detResult.signals,
+          detResult.exposureRisk,
+          aiSignals,
+        );
+      }
+
+      if (forceAi || shouldEscalateToTier2Inkling(finalResult)) {
+        const inklingSignal = (await step.do(
+          "run-tier2-inkling-reasoning",
+          {
+            retries: { limit: 2, delay: "3 seconds", backoff: "exponential" },
+            timeout: "45 seconds",
+          },
+          async () => {
+            const startedAt = Date.now();
+            const sig = await runInklingReasoningJudge(
+              this.env.AI,
+              tier2Model,
+              context.incident,
+              context.rayCtx,
+              context.canaries,
+              clefSignal,
+            );
+            await recordAiMetric(
+              this.env.OPS_DB,
+              "tier2_inkling",
+              tier2Model,
+              Date.now() - startedAt,
+              sig,
+            );
+            return sig;
+          },
+        )) as JudgeSignal | null;
+
+        if (inklingSignal) {
+          aiSignals.push(inklingSignal);
+          finalResult = combineSignals(
+            detResult.priorL0,
+            detResult.signals,
+            detResult.exposureRisk,
+            aiSignals,
+          );
+        }
+      }
+    }
+
+    const decidedAt = new Date().toISOString();
+
+    // Step 4: Persist final verdict + per-judge evidence rows to D1
+    await step.do("persist-d1-verdict", async () => {
+      const clearEvidence = this.env.OPS_DB.prepare(
+        "DELETE FROM judge_evidence WHERE incident_id = ?1",
+      ).bind(incidentId);
+
+      const updateIncident = this.env.OPS_DB.prepare(`
+        UPDATE incidents SET
+          status = 'decided',
+          verdict = ?1,
+          decision_source = ?2,
+          tp_probability = ?3,
+          confidence = ?4,
+          conflict_kappa = ?5,
+          prior_l0 = ?6,
+          exposure_risk = ?7,
+          workflow_instance_id = ?8,
+          decided_at = ?9
+        WHERE incident_id = ?10 AND COALESCE(decision_source, '') != 'analyst_override'
+      `).bind(
+        finalResult.verdict,
+        finalResult.decisionSource,
+        finalResult.tpProbability,
+        finalResult.confidence,
+        finalResult.conflictKappa,
+        finalResult.priorL0,
+        finalResult.exposureRisk,
+        event.instanceId,
+        decidedAt,
+        incidentId,
+      );
+
+      const insertEv = this.env.OPS_DB.prepare(`
+        INSERT INTO judge_evidence (
+          incident_id, judge_group, judge_name, llr, confidence, rationale, evidence_json, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+      `);
+
+      const stmts = [
+        clearEvidence,
+        updateIncident,
+        ...finalResult.signals.map((s) =>
+          insertEv.bind(
+            incidentId,
+            s.group,
+            s.judgeName,
+            s.llr,
+            s.confidence,
+            s.rationale,
+            s.evidence ? JSON.stringify(s.evidence) : null,
+            decidedAt,
+          ),
+        ),
+      ];
+
+      await this.env.OPS_DB.batch(stmts);
+    });
+
+    // Step 5: Emit immutable verdict record to Basin `verdicts_stream` -> `waf.verdicts` Iceberg table
+    await step.do("emit-basin-verdict", async () => {
+      const row: BasinVerdictRow = {
+        event_date: decidedAt.slice(0, 10),
+        decided_at: decidedAt,
+        incident_id: incidentId,
+        account_id: context.incident.account_id,
+        zone_name: context.incident.zone_name,
+        rule_id: context.incident.rule_id,
+        path_template: context.incident.path_template,
+        sample_ray_id: context.incident.sample_ray_id,
+        client_ip: context.incident.client_ip,
+        event_count: context.incident.event_count,
+        decision_source: finalResult.decisionSource,
+        verdict: finalResult.verdict,
+        tp_probability: finalResult.tpProbability,
+        confidence: finalResult.confidence,
+        conflict_kappa: finalResult.conflictKappa,
+        prior_l0: finalResult.priorL0,
+        llr_attack_score: finalResult.groupLlrs.attack_score,
+        llr_payload: finalResult.groupLlrs.payload_semantics,
+        llr_bot_fp: finalResult.groupLlrs.client_authenticity,
+        llr_canary: finalResult.groupLlrs.canary_reputation,
+        llr_cve_intel: finalResult.groupLlrs.cve_intel,
+        llr_population: finalResult.groupLlrs.population_consensus,
+        llr_org_domain: null,
+        exposure_risk: finalResult.exposureRisk,
+        analyst_email: null,
+        override_reason: null,
+        extra_json: JSON.stringify({ workflow_instance_id: event.instanceId }),
+      };
+
+      await this.env.VERDICTS_STREAM.send([row as unknown as Record<string, unknown>]);
+    });
+
+    return finalResult;
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "firewall-analyzer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare WAF Analyzer Platform — Design Blueprint, Tool-Agnostic Specs, and Cost & Capacity Calculator",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=@firewall-analyzer/cost-calculator run dev",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "deploy:calculator": "npm --workspace=@firewall-analyzer/cost-calculator run deploy",
+    "deploy:ingest": "npm --workspace=@firewall-analyzer/ingest-worker run deploy",
+    "deploy:judge": "npm --workspace=@firewall-analyzer/judge-engine run deploy",
+    "deploy:dashboard": "npm --workspace=@firewall-analyzer/dashboard run deploy",
+    "deploy:admin": "npm --workspace=@firewall-analyzer/admin-dashboard run deploy"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

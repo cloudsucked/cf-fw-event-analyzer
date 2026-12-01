@@ -1,0 +1,12 @@
+cloudflare_api_token = "replace_with_target_account_api_token"
+account_id           = "replace_with_target_account_id"
+ingest_secret        = "replace_with_shared_ingest_bearer_secret"
+
+zone_ids = {
+  "example.com"     = "replace_with_zone_id_1"
+  "api.example.com" = "replace_with_zone_id_2"
+}
+
+use_account_level_logpush          = false
+enable_bot_and_attack_score_fields = true
+deploy_canary_rulesets             = true

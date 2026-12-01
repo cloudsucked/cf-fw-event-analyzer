@@ -1,8 +1,8 @@
 # Cloudflare WAF Analyzer
 
-Multi-account Cloudflare WAF telemetry ingestion, HPKE payload decryption, Basin (R2 Iceberg) lakehouse analytics, Bayesian multi-judge incident adjudication, and an interactive Cost & Capacity Calculator.
+Self-hosted multi-account Cloudflare WAF telemetry ingestion, HPKE payload decryption, Basin (R2 Iceberg) lakehouse analytics, Bayesian multi-judge incident adjudication, and an interactive Cost & Capacity Calculator.
 
-Designed to scale cleanly from a single-zone POC (`example.com`) to 3 accounts / 374–1,500 zones and beyond (up to 50 accounts / 2,000+ zones) with zero per-zone Logpush sprawl.
+Built for an organization with multiple Cloudflare accounts and zones to centrally analyze Managed WAF events across its own estate—scaling cleanly from a single-zone POC (`example.com`) to 50+ accounts / 2,000+ zones with zero per-zone Logpush sprawl.
 
 ## Architecture Overview
 
@@ -25,8 +25,8 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete blueprint, i
 ├── deployments/
 │   ├── schema.json              # JSON Schema for tool-agnostic deployment manifests
 │   ├── poc.example.yaml         # POC environment manifest template (example.com)
-│   └── customer.example.yaml    # Multi-account production manifest template (3 accounts / 374–1,500 zones)
-├── onboarding/                  # Standalone customer onboarding kit (Bash + Terraform + Logpush/Canary JSONs)
+│   └── organization.example.yaml # Multi-account organization manifest template
+├── onboarding/                   # Standalone account onboarding kit (Bash + Terraform + Logpush/Canary JSONs)
 ├── config/
 │   ├── basin/                   # Basin Pipelines stream schemas (JSON) & fan-out SQL
 │   ├── canaries/                # Account-level Custom & Rate Limiting Canary rules (YAML)

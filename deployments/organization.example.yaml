@@ -1,0 +1,71 @@
+# Sanitized Multi-Account Organization Template
+# Copy to deployments/<org>.prod.yaml and fill in your organization's account/zone IDs.
+# Organization-specific judge logic is incorporated directly as first-party judges in packages/judges/
+# after signal audit & deduplication (see docs/ARCHITECTURE.md Section 8).
+
+env: org-prod
+
+central_account:
+  account_id: "<CENTRAL_ACCOUNT_ID>"
+  zone_id: "<CENTRAL_ZONE_ID>"
+  base_domain: "secops.example.com"
+  ingest_host: "logpush.secops.example.com"
+  dashboard_host: "analyzer.secops.example.com"
+  r2_bucket: "waf-analyzer-lakehouse-prod"
+  basin_namespace: "waf"
+  d1_database_name: "waf-analyzer-ops-prod"
+  triage_queue_name: "waf-triage-queue-prod"
+
+features:
+  http_filter_mode: "security_first"
+  filter_attack_traffic: true
+  enable_d1_hot_canary_cache: true
+  enable_d1_population_rollup: true
+  workers_ai_model: "@cf/google/gemma-4-26b-a4b-it"
+  iceberg_retention_days: 30
+  basin_roll_interval_seconds: 60
+  workflow_retention: "24 hours"
+  cve_sync_cron: "0 */2 * * *"
+
+judges:
+  enabled:
+    attack_score: true
+    payload_heuristic: true
+    bot_fingerprint: true
+    canary_reputation: true
+    cve_intel: true
+    population_baseline: true
+    workers_ai: true
+    # Enable once organization domain judge logic is audited and built into packages/judges/:
+    org_domain: false
+  priors_file: "config/judges/priors.yaml"
+  ensemble_file: "config/judges/ensemble.yaml"
+
+source_accounts:
+  - account_id: "<SOURCE_ACCOUNT_1_ID>"
+    name: "org-account-prod"
+    deploy_canaries: true
+    deploy_logpush: true
+    entitlements:
+      bot_management: true
+      cloudforce_one_intel: true
+      advanced_managed_lists: true
+      leaked_credentials: true
+  - account_id: "<SOURCE_ACCOUNT_2_ID>"
+    name: "org-account-staging"
+    deploy_canaries: true
+    deploy_logpush: true
+    entitlements:
+      bot_management: true
+      cloudforce_one_intel: false
+      advanced_managed_lists: true
+      leaked_credentials: true
+  - account_id: "<SOURCE_ACCOUNT_3_ID>"
+    name: "org-account-bu-web"
+    deploy_canaries: true
+    deploy_logpush: true
+    entitlements:
+      bot_management: true
+      cloudforce_one_intel: false
+      advanced_managed_lists: false
+      leaked_credentials: true
