@@ -39,7 +39,7 @@ export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
               await recordWorkerError(this.env.OPS_DB, {
                 worker: "waf-analyzer-judge",
                 stage: "spawn_judgement_workflow",
-                route: "queue:waf-triage-queue",
+                route: "queue:waf-triage-queue-demo",
                 error: singleErr,
                 recovered: false,
                 metadata: { incidentId },
@@ -62,8 +62,8 @@ export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
   }
 
   /**
-   * Queue consumer for `waf-triage-queue`.
-   * Clusters incoming Managed WAF events into 15-minute buckets, updates D1 incidents
+   * Queue consumer for `waf-triage-queue-demo`.
+   * Clusters incoming Managed WAF events into 60-minute buckets, updates D1 incidents
    * and population baselines, and spawns IncidentJudgementWorkflow for pending clusters.
    */
   async queue(batch: MessageBatch<TriageQueueMessage>): Promise<void> {

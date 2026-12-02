@@ -5,7 +5,7 @@
   "destination_conf": "https://logpush.example.com/v1/http-requests?header_Authorization=Bearer%20<URL_ENCODED_INGEST_SECRET>&header_X-Source-Account-Id=<TARGET_ACCOUNT_ID>",
   "max_upload_bytes": 5000000,
   "max_upload_interval_seconds": 30,
-  "filter": "{\"where\":{\"or\":[{\"key\":\"SecurityAction\",\"operator\":\"!eq\",\"value\":\"\"},{\"and\":[{\"key\":\"BotScore\",\"operator\":\"gt\",\"value\":0},{\"key\":\"BotScore\",\"operator\":\"lt\",\"value\":30}]},{\"and\":[{\"key\":\"WAFAttackScore\",\"operator\":\"gt\",\"value\":0},{\"key\":\"WAFAttackScore\",\"operator\":\"leq\",\"value\":80}]},{\"key\":\"EdgeResponseStatus\",\"operator\":\"geq\",\"value\":400}]}}",
+  "filter": "{\"where\":{\"or\":[{\"key\":\"SecurityAction\",\"operator\":\"!eq\",\"value\":\"\"},{\"key\":\"SecuritySources\",\"operator\":\"contains\",\"value\":\"firewallManaged\"},{\"key\":\"SecuritySources\",\"operator\":\"contains\",\"value\":\"waf\"},{\"and\":[{\"key\":\"BotScore\",\"operator\":\"gt\",\"value\":0},{\"key\":\"BotScore\",\"operator\":\"lt\",\"value\":30}]},{\"and\":[{\"key\":\"WAFAttackScore\",\"operator\":\"gt\",\"value\":0},{\"key\":\"WAFAttackScore\",\"operator\":\"leq\",\"value\":80}]},{\"key\":\"EdgeResponseStatus\",\"operator\":\"geq\",\"value\":400}]}}",
   "output_options": {
     "output_type": "ndjson",
     "timestamp_format": "rfc3339",

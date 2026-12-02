@@ -2,7 +2,7 @@ import { recordWorkerError } from "@firewall-analyzer/shared";
 import { extractAccessJwt, verifyAccessJwt, type VerifiedAccessIdentity } from "./access-auth";
 import type { AdminEnv } from "./env";
 import { buildOnboardingZip } from "./onboarding-bundle";
-import { collectAdminHealth, parseTelemetryWindow } from "./telemetry";
+import { collectAdminHealth, dispatchAlertWebhook, parseTelemetryWindow } from "./telemetry";
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -104,7 +104,7 @@ export default {
         return jsonResponse({ ok: true, data: payload });
       }
 
-      // 3. Download Account Onboarding Package (.zip) with opt-out INGEST_SECRET pre-fill
+      // 3. Download Customer Onboarding Package (.zip) with opt-out INGEST_SECRET pre-fill
       if (url.pathname === "/api/onboarding/download" && request.method === "POST") {
         let includeSecret = true;
         try {
@@ -203,6 +203,109 @@ export default {
         return jsonResponse({ ok: true, deletedRows: changes });
       }
 
+      // 7. Ops Action: Inspect DLQ Backlog & Queue Health
+      if (url.pathname === "/api/ops/dlq-inspect" && request.method === "POST") {
+        const token = await env.ADMIN_API_TOKEN.get();
+        const queuesRes = await fetch(
+          `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/queues`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        const queuesData = (await queuesRes.json().catch(() => ({}))) as {
+          result?: Array<{
+            queue_id: string;
+            queue_name: string;
+            producers_total_count?: number;
+            consumers_total_count?: number;
+          }>;
+        };
+        const dlq = (queuesData.result ?? []).find(
+          (q) => q.queue_name.includes("waf-triage") && q.queue_name.includes("dlq"),
+        );
+        if (!dlq) {
+          return jsonResponse({ ok: true, found: false, message: "No waf-triage DLQ queue found." });
+        }
+
+        // Pull non-destructively (visibility_timeout_ms=1000) if consumer pull is enabled, or return queue metadata
+        let sampleMessages: Array<{ id?: string; attempts?: number; timestamp_ms?: number; preview?: string }> = [];
+        try {
+          const pullRes = await fetch(
+            `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/queues/${dlq.queue_id}/messages/pull`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ batch_size: 5, visibility_timeout_ms: 1000 }),
+            },
+          );
+          if (pullRes.ok) {
+            const pullData = (await pullRes.json().catch(() => ({}))) as {
+              result?: {
+                messages?: Array<{
+                  id?: string;
+                  attempts?: number;
+                  timestamp_ms?: number;
+                  body?: unknown;
+                }>;
+              };
+            };
+            sampleMessages = (pullData.result?.messages ?? []).map((m) => ({
+              id: m.id,
+              attempts: m.attempts,
+              timestamp_ms: m.timestamp_ms,
+              preview: typeof m.body === "string" ? m.body.slice(0, 200) : JSON.stringify(m.body ?? null).slice(0, 200),
+            }));
+          }
+        } catch {
+          // Pull requires an http_pull consumer; gracefully fall back to metadata inspection
+        }
+
+        await writeAuditLog(env.OPS_DB, email, "ops_dlq_inspect", {
+          queueId: dlq.queue_id,
+          queueName: dlq.queue_name,
+          sampled: sampleMessages.length,
+        });
+        return jsonResponse({
+          ok: true,
+          found: true,
+          queueId: dlq.queue_id,
+          queueName: dlq.queue_name,
+          producers: dlq.producers_total_count ?? 0,
+          consumers: dlq.consumers_total_count ?? 0,
+          sampledCount: sampleMessages.length,
+          sampleMessages,
+        });
+      }
+
+      // 8. Ops Action: Set/Update friendly Account Name in D1 account_directory
+      if (url.pathname === "/api/ops/account-name" && request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          accountId?: string;
+          accountName?: string;
+        };
+        const accountId = (body.accountId ?? "").trim();
+        const accountName = (body.accountName ?? "").trim().slice(0, 120);
+        if (!accountId || !accountName) {
+          return jsonResponse({ ok: false, error: "accountId and accountName are required" }, 400);
+        }
+        const nowIso = new Date().toISOString();
+        await env.OPS_DB.prepare(
+          `INSERT INTO account_directory (account_id, account_name, updated_at)
+           VALUES (?1, ?2, ?3)
+           ON CONFLICT(account_id) DO UPDATE SET
+             account_name = excluded.account_name,
+             updated_at = excluded.updated_at`,
+        )
+          .bind(accountId, accountName, nowIso)
+          .run();
+        await writeAuditLog(env.OPS_DB, email, "ops_set_account_name", {
+          accountId,
+          accountName,
+        }, accountId);
+        return jsonResponse({ ok: true, accountId, accountName });
+      }
+
       return jsonResponse({ ok: false, error: "Not found" }, 404);
     } catch (err) {
       console.error("waf-analyzer-admin unhandled error:", err);
@@ -222,6 +325,35 @@ export default {
         },
         500,
       );
+    }
+  },
+
+  // Proactive SLO Webhook Dispatcher (runs on cron if ALERT_WEBHOOK_URL is configured)
+  async scheduled(_controller: ScheduledController, env: AdminEnv): Promise<void> {
+    if (!env.ALERT_WEBHOOK_URL) return;
+    try {
+      const payload = await collectAdminHealth(env, "60m");
+      if (payload.overallStatus !== "healthy") {
+        const res = await dispatchAlertWebhook(env.ALERT_WEBHOOK_URL, payload);
+        if (!res.sent && res.error) {
+          await recordWorkerError(env.OPS_DB, {
+            worker: "waf-analyzer-admin",
+            stage: "scheduled_alert_webhook",
+            route: "cron:alert-check",
+            error: new Error(res.error),
+            recovered: false,
+          });
+        }
+      }
+    } catch (err) {
+      console.error("Scheduled SLO alert check failed:", err);
+      await recordWorkerError(env.OPS_DB, {
+        worker: "waf-analyzer-admin",
+        stage: "scheduled_alert_check",
+        route: "cron:alert-check",
+        error: err,
+        recovered: false,
+      });
     }
   },
 };

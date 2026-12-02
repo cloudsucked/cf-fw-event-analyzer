@@ -45,18 +45,18 @@ describe("Cloudflare Access RS256 JWT Verification", () => {
     const overrideKeys = new Map<string, CryptoKey>([["kid-test-1", keyPair.publicKey]]);
     const now = Math.floor(Date.now() / 1000);
     const opts = {
-      teamDomain: "https://acme-sec.cloudflareaccess.com",
+      teamDomain: "https://my-team.cloudflareaccess.com",
       expectedAud: "aud-analyzer-123",
-      allowedEmailDomain: "example.com",
+      allowedEmailDomain: "cloudflare.com",
       nowSeconds: now,
       overrideKeys,
     };
 
     // Valid token
     const validJwt = await signTestJwt(keyPair.privateKey, "kid-test-1", {
-      iss: "https://acme-sec.cloudflareaccess.com",
+      iss: "https://my-team.cloudflareaccess.com",
       aud: ["aud-analyzer-123"],
-      email: "analyst@example.com",
+      email: "nico@cloudflare.com",
       sub: "user-1",
       iat: now - 10,
       exp: now + 3600,
@@ -64,7 +64,7 @@ describe("Cloudflare Access RS256 JWT Verification", () => {
     const okRes = await verifyAccessJwt(validJwt, opts);
     expect(okRes).toEqual({
       ok: true,
-      identity: { email: "analyst@example.com", sub: "user-1", iat: now - 10, exp: now + 3600 },
+      identity: { email: "nico@cloudflare.com", sub: "user-1", iat: now - 10, exp: now + 3600 },
     });
 
     // Tampered payload fails signature verification
@@ -72,9 +72,9 @@ describe("Cloudflare Access RS256 JWT Verification", () => {
     const tamperedPayload = toBase64Url(
       new TextEncoder().encode(
         JSON.stringify({
-          iss: "https://acme-sec.cloudflareaccess.com",
+          iss: "https://my-team.cloudflareaccess.com",
           aud: ["aud-analyzer-123"],
-          email: "admin@example.com",
+          email: "admin@cloudflare.com",
           sub: "user-1",
           exp: now + 3600,
         }),
@@ -85,18 +85,18 @@ describe("Cloudflare Access RS256 JWT Verification", () => {
 
     // Wrong audience rejected
     const wrongAud = await signTestJwt(keyPair.privateKey, "kid-test-1", {
-      iss: "https://acme-sec.cloudflareaccess.com",
+      iss: "https://my-team.cloudflareaccess.com",
       aud: ["aud-other-app"],
-      email: "analyst@example.com",
+      email: "nico@cloudflare.com",
       exp: now + 3600,
     });
     expect((await verifyAccessJwt(wrongAud, opts)).ok).toBe(false);
 
-    // Non-@example.com email passes when Access policy controls allowed list (no domain lock)
+    // Non-@cloudflare.com email passes when Access policy controls allowed list (no domain lock)
     const externalListEmail = await signTestJwt(keyPair.privateKey, "kid-test-1", {
-      iss: "https://acme-sec.cloudflareaccess.com",
+      iss: "https://my-team.cloudflareaccess.com",
       aud: ["aud-analyzer-123"],
-      email: "partner@external.example",
+      email: "partner@customer.example",
       sub: "user-2",
       exp: now + 3600,
     });
@@ -108,9 +108,9 @@ describe("Cloudflare Access RS256 JWT Verification", () => {
 
     // Expired token rejected
     const expired = await signTestJwt(keyPair.privateKey, "kid-test-1", {
-      iss: "https://acme-sec.cloudflareaccess.com",
+      iss: "https://my-team.cloudflareaccess.com",
       aud: ["aud-analyzer-123"],
-      email: "analyst@example.com",
+      email: "nico@cloudflare.com",
       exp: now - 600,
     });
     expect((await verifyAccessJwt(expired, opts)).ok).toBe(false);
@@ -138,6 +138,43 @@ describe("Basin SQL Guardrails", () => {
     expect(validateAndNormalizeBasinSql("DELETE FROM waf.firewall_events WHERE event_date = '2026-11-26'").ok).toBe(false);
     expect(validateAndNormalizeBasinSql("SELECT * FROM waf.verdicts WHERE event_date = '2026-11-26'; DROP TABLE x").ok).toBe(false);
   });
+
+  it("supports WITH CTEs with outer LIMIT enforcement (without touching inner CTE LIMITs) and EXPLAIN", () => {
+    const cteNoOuterLimit = validateAndNormalizeBasinSql(
+      "WITH top_ips AS (SELECT client_ip, COUNT(*) AS hits FROM waf.firewall_events WHERE event_date = '2026-11-26' GROUP BY client_ip ORDER BY hits DESC LIMIT 50) SELECT * FROM top_ips",
+    );
+    expect(cteNoOuterLimit.ok).toBe(true);
+    if (cteNoOuterLimit.ok) {
+      expect(cteNoOuterLimit.sql).toContain("LIMIT 50)");
+      expect(cteNoOuterLimit.sql.endsWith("SELECT * FROM top_ips LIMIT 200")).toBe(true);
+    }
+
+    const cteExcessiveOuterLimit = validateAndNormalizeBasinSql(
+      "WITH top_ips AS (SELECT client_ip FROM waf.firewall_events WHERE event_date = '2026-11-26' LIMIT 50) SELECT * FROM top_ips LIMIT 9999 OFFSET 25",
+    );
+    expect(cteExcessiveOuterLimit.ok).toBe(true);
+    if (cteExcessiveOuterLimit.ok) {
+      expect(cteExcessiveOuterLimit.sql).toContain("LIMIT 50)");
+      expect(cteExcessiveOuterLimit.sql.endsWith("LIMIT 500 OFFSET 25")).toBe(true);
+    }
+
+    // CTE missing time-partition predicate must still be rejected
+    expect(
+      validateAndNormalizeBasinSql("WITH all_rows AS (SELECT * FROM waf.firewall_events) SELECT * FROM all_rows").ok,
+    ).toBe(false);
+
+    // EXPLAIN and schema discovery commands pass without mutating
+    const explainRes = validateAndNormalizeBasinSql(
+      "EXPLAIN FORMAT JSON SELECT ray_id FROM waf.firewall_events WHERE event_date = '2026-11-26' LIMIT 10",
+    );
+    expect(explainRes).toEqual({
+      ok: true,
+      sql: "EXPLAIN FORMAT JSON SELECT ray_id FROM waf.firewall_events WHERE event_date = '2026-11-26' LIMIT 10",
+    });
+    expect(validateAndNormalizeBasinSql("EXPLAIN DELETE FROM waf.firewall_events").ok).toBe(false);
+    expect(validateAndNormalizeBasinSql("SHOW TABLES IN waf").ok).toBe(true);
+    expect(validateAndNormalizeBasinSql("DESCRIBE waf.firewall_events").ok).toBe(true);
+  });
 });
 
 describe("Dashboard API Worker fail-closed auth", () => {
@@ -151,11 +188,11 @@ describe("Dashboard API Worker fail-closed auth", () => {
         reconcilePendingIncidents: vi.fn(),
       },
       BASIN_SQL_TOKEN: { get: vi.fn() },
-      ACCESS_TEAM_DOMAIN: "https://acme-sec.cloudflareaccess.com",
+      ACCESS_TEAM_DOMAIN: "https://my-team.cloudflareaccess.com",
       ACCESS_AUD: "aud-123",
       ALLOWED_EMAIL_DOMAIN: "cloudflare.com",
-      ACCOUNT_ID: "00000000000000000000000000000001",
-      BASIN_BUCKET: "waf-analyzer-lakehouse",
+      ACCOUNT_ID: "11111111111111111111111111111111",
+      BASIN_BUCKET: "waf-analyzer-lakehouse-demo",
     } satisfies DashboardEnv;
 
     const res = await worker.fetch(new Request("https://analyzer.example.com/api/overview"), mockEnv);

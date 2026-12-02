@@ -354,14 +354,43 @@ export async function upsertClustersAndBaseline(
     INSERT INTO population_baseline (
       account_id, zone_name, rule_id, path_template, window_day,
       event_count, distinct_ip_count, sample_ips_json, updated_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ) VALUES (
+      ?1, ?2, ?3, ?4, ?5,
+      ?6,
+      MAX(
+        ?7,
+        COALESCE(
+          (SELECT COUNT(DISTINCT client_ip)
+           FROM incidents
+           WHERE account_id = ?1
+             AND zone_name = ?2
+             AND rule_id = ?3
+             AND path_template = ?4
+             AND substr(first_seen_ts, 1, 10) = ?5),
+          ?7
+        )
+      ),
+      ?8, ?9
+    )
     ON CONFLICT(account_id, zone_name, rule_id, path_template, window_day) DO UPDATE SET
       event_count = population_baseline.event_count + excluded.event_count,
-      distinct_ip_count = population_baseline.distinct_ip_count + excluded.distinct_ip_count,
+      distinct_ip_count = MAX(
+        1,
+        COALESCE(
+          (SELECT COUNT(DISTINCT client_ip)
+           FROM incidents
+           WHERE account_id = excluded.account_id
+             AND zone_name = excluded.zone_name
+             AND rule_id = excluded.rule_id
+             AND path_template = excluded.path_template
+             AND substr(first_seen_ts, 1, 10) = excluded.window_day),
+          population_baseline.distinct_ip_count
+        )
+      ),
       updated_at = excluded.updated_at
   `);
 
-  const batchStmts: D1PreparedStatement[] = [];
+  const incidentStmts: D1PreparedStatement[] = [];
   for (const c of clusters) {
     const s = c.sample;
     const catEntry = catalog.get(s.rule_id);
@@ -402,7 +431,7 @@ export async function upsertClustersAndBaseline(
       owaspBreakdownJson = JSON.stringify(breakdown);
     }
 
-    batchStmts.push(
+    incidentStmts.push(
       upsertIncStmt.bind(
         c.incidentId,
         c.clusterKey,
@@ -446,8 +475,14 @@ export async function upsertClustersAndBaseline(
     );
   }
 
+  // Write incidents first so population_baseline's exact COUNT(DISTINCT client_ip) sees this batch
+  for (let i = 0; i < incidentStmts.length; i += 50) {
+    await db.batch(incidentStmts.slice(i, i + 50));
+  }
+
+  const popStmts: D1PreparedStatement[] = [];
   for (const p of popMap.values()) {
-    batchStmts.push(
+    popStmts.push(
       upsertPopStmt.bind(
         p.accountId,
         p.zoneName,
@@ -462,8 +497,8 @@ export async function upsertClustersAndBaseline(
     );
   }
 
-  for (let i = 0; i < batchStmts.length; i += 50) {
-    await db.batch(batchStmts.slice(i, i + 50));
+  for (let i = 0; i < popStmts.length; i += 50) {
+    await db.batch(popStmts.slice(i, i + 50));
   }
 
   // Return all clusters in this batch that still need a workflow spawned (status='pending' & no workflow_instance_id)

@@ -3,7 +3,7 @@
 > **POC Account:** `My Org (POC)` (`<YOUR_CLOUDFLARE_ACCOUNT_ID>`)  
 > **POC Zone:** `example.com` (`<YOUR_CONTROL_PLANE_ZONE_ID>`)  
 > **Target Scale:** Single-zone POC to 50+ accounts / 2,000+ zones  
-> **Last Verified Against Cloudflare Docs:** November 2026
+> **Last Verified Against Cloudflare Docs:** December 2026
 
 ---
 
@@ -11,9 +11,9 @@
 
 The **WAF Analyzer** is a multi-account security telemetry and automated True Positive / False Positive (TP/FP) triage platform built natively on the Cloudflare Developer Platform.
 
-Source Enterprise accounts stream account-scoped `firewall_events` and filtered `http_requests` via Logpush to a central collector Worker (`logpush.<domain>`). The collector streams, decompresses, decrypts HPKE WAF matched payloads, writes columnar Iceberg tables via **Basin Pipelines** into **Basin Catalog (R2)**, and routes Managed WAF events through a **Triage Queue** and zone-sharded **Incident Coalescer Durable Objects** into durable **Cloudflare Workflows**.
+Source Enterprise accounts stream account-scoped `firewall_events` and filtered `http_requests` via Logpush to a central collector Worker (`logpush.<domain>`). The collector streams and decompresses NDJSON in bounded slices, decrypts HPKE WAF matched payloads, writes columnar Iceberg tables via **Basin Pipelines** into **Basin Catalog (R2)**, populates D1 hot caches, and routes Managed WAF events through a byte-bounded **Triage Queue** into `waf-analyzer-judge`, which clusters events into 60-minute D1 incident buckets and spawns durable **Cloudflare Workflows** (`IncidentJudgementWorkflow`).
 
-Each coalesced WAF incident is evaluated by an ensemble of first-party RPC **Judgement Workers** (Attack Score, Payload Heuristics, Bot/JA4 Authenticity, Cross-Account Canary Reputation, CVE/IOC Intelligence, Population Consensus, and conditional Workers AI reasoning), producing calibrated TP/FP probabilities, epistemic confidence scores, explainable log-odds attribution, auto-drafted WAF Exception expressions, and a human override feedback loop via the **Analyzer Dashboard** (`analyzer.<domain>`).
+Each clustered WAF incident is evaluated by an ensemble of 6 orthogonal deterministic judges (Attack Score, Payload Heuristics, Bot/JA4 Authenticity, Cross-Account Canary Reputation, CVE/IOC Intelligence, and Population Consensus) plus a conditional two-tier Workers AI judge (`@cf/cloudflare/clef` → `@cf/thinkingmachines/inkling-2-small`), producing calibrated TP/FP probabilities, epistemic confidence scores, explainable log-odds attribution, auto-drafted WAF Exception expressions, and a human override feedback loop via the **Analyzer Dashboard** (`analyzer.<domain>`).
 
 ---
 
@@ -21,7 +21,7 @@ Each coalesced WAF incident is evaluated by an ensemble of first-party RPC **Jud
 
 All architectural choices below are grounded in verified Cloudflare platform behavior:
 
-1. **Account-Scoped Logpush (`firewall_events` & `http_requests`):** Both datasets support account-scoped Logpush jobs with `ZoneName` included, reducing job count from `2 × zones` (up to 4,000 jobs) down to **`2 × accounts`** (10 jobs for 5 accounts; 100 jobs for 50 accounts).
+1. **Account-Scoped Logpush (`firewall_events` & `http_requests`):** Both datasets support account-scoped Logpush jobs with `ZoneName` included, reducing job count from `2 × zones` (up to 4,000 jobs) down to **`2 × accounts`** (6 jobs for 3 accounts; 100 jobs for 50 accounts).
 2. **Cross-Account `http_requests` → Basin Ingest:**
    - Logpush's native *Basin Pipelines* destination is single-account only and does not support cross-account fan-in for account-scoped `http_requests`.
    - Basin Pipelines HTTP endpoints require JSON arrays (`[...]`, max **5 MB** per request), whereas Logpush HTTP pushes **gzipped NDJSON** (plus an uncompressed `{"content":"tests"}` probe during job validation).
@@ -30,63 +30,65 @@ All architectural choices below are grounded in verified Cloudflare platform beh
    - `firewall_events` includes `WAFAttackScore`, `WAFSQLiAttackScore`, `WAFXSSAttackScore`, `WAFRCEAttackScore`, `WAFRequestSignatureCategories`, `WAFRequestSignatureRefs`, `Action`, `Source`, `RuleID`, `Ref`, `MatchIndex`, `LeakedCredentialCheckResult`, and `Metadata.encrypted_matched_data`.
    - `firewall_events` **omits** `BotScore`, `BotScoreSrc`, `BotDetectionIDs`, `BotDetectionTags`, `BotTags`, `VerifiedBotCategory`, `JA3Hash`, `JA4`, `JA4Signals`, `JSDetectionPassed`, and `ClientMTLSAuthStatus` — all of which live exclusively in `http_requests` and are correlated by `RayID` / `ClientIP` / `JA4`.
 4. **Basin Limits & Read-Only Semantics:**
-   - Account quotas: **20 streams, 20 sinks, 20 pipelines max** → all source accounts across the organization share unified Iceberg tables (`account_id`, `zone_name`, `event_date`).
+   - Account quotas: **20 streams, 20 sinks, 20 pipelines max** → all source accounts share multi-tenant Iceberg tables (`account_id`, `zone_name`, `event_date`).
    - Basin Catalog Iceberg sinks enforce a **minimum 60-second `roll-interval`** (typical end-to-end availability ~90–150s).
    - Stream schemas and Pipeline SQL are **immutable after creation**; design top-level pruning columns and an `extra_json` escape hatch upfront.
    - **Basin SQL** is strictly **read-only** (`SELECT`/`WITH`/`EXPLAIN`/`SHOW`/`DESCRIBE`), bills `$0.0025/GB` compressed scanned with a **10 MB per-query floor**, and budget-gates exact `COUNT(DISTINCT)` / `MEDIAN` / unfiltered multi-way joins.
 5. **Workflows Limits & Billing:**
    - Creation rate: **100/sec per Workflow** (300/sec account). Concurrency: **50,000 running**, **unlimited `waiting`** (`step.sleep` and `step.waitForEvent` consume **0** concurrency slots).
    - Billing: `$0.80 / 100k steps` (500k included) + `$0.20/GB-mo` state storage (set `default_retention: "24 hours"` since durable verdicts live in D1 + `waf.verdicts`).
-   - **Solution:** Never create 1 Workflow per raw firewall event. Coalesce bursts into incident clusters via `IncidentCoalescer` Durable Objects.
+   - **Solution:** Never create 1 Workflow per raw firewall event. Coalesce bursts into deterministic **60-minute incident clusters** in the `waf-analyzer-judge` Queue consumer via idempotent D1 `incidents` upserts (`ON CONFLICT(incident_id)`) + idempotent `createBatch` Workflow IDs + a 5-minute cron reconciler.
 
 ---
 
 ## 3. System Architecture Topology
 
 ```txt
-  SOURCE ACCOUNTS (1 -> 50+ ACCOUNTS / 1 -> 2,000+ ZONES)         CENTRAL ACCOUNT (CONTROL PLANE)
+  SOURCE ACCOUNTS (SINGLE ORG: 1 -> 50+ ACCOUNTS / 2,000 ZONES)   CENTRAL ACCOUNT (CONTROL PLANE)
 ┌────────────────────────────────────────────────────────┐   ┌────────────────────────────────────────────────────────────┐
 │ Account-Level Canary Custom Ruleset    (action = log)  │   │          logpush.<domain> (Ingestion Worker)               │
-│ Account-Level Canary Rate-Limit Ruleset(action = log)  │   │ • Per-account Bearer token -> verified account_id          │
-│ Managed Rulesets + Shared X25519 HPKE Payload Logging  │   │ • Streaming DecompressionStream("gzip") + NDJSON parser    │
+│ Account-Level Canary Rate-Limit Ruleset(action = log)  │   │ • Shared Secrets Store Bearer token + X-Source-Account-Id  │
+│ Managed Rulesets + Shared X25519 HPKE Payload Logging  │   │ • Streaming DecompressionStream("gzip") + sliced NDJSON    │
 ├────────────────────────────────────────────────────────┤   │ • Cached WebCrypto HPKE decrypt (encrypted_matched_data)   │
 │ Account Logpush #1: firewall_events                    │   │ • Writes hot RayID (security rows) + hot Canary IPs -> D1  │
-│  filter_attack_traffic: true  ─────────────────────────┼──►│ • Chunks <=3.5MB -> env.FIREWALL_STREAM / env.HTTP_STREAM  │
+│  max_upload_bytes: 5,000,000 ──────────────────────────┼──►│ • Chunks <=4.2MB -> env.FIREWALL_STREAM / env.HTTP_STREAM  │
 │ Account Logpush #2: http_requests                      │   └──────────┬─────────────────────────────────┬───────────────┘
-│  filter_attack_traffic: true + Security-First filter ──┼──►           │                                 │ Managed WAF hits
+│  Security-First Logpush Filter ────────────────────────┼──►           │                                 │ Managed WAF hits
 └────────────────────────────────────────────────────────┘              ▼                                 ▼
                                                              ┌───────────────────────┐         ┌──────────────────────┐
                                                              │    Basin Pipelines    │         │     Triage Queue     │
-                                                             │ (3 Streams, 4 Sinks,  │         │ (40-50 events / msg) │
-                                                             │  3 Pipelines total)   │         └──────────┬───────────┘
-                                                             └──────────┬────────────┘                    ▼
-                                                                        ▼                      ┌──────────────────────┐
-                                                             ┌───────────────────────┐         │  IncidentCoalescer   │
-                                                             │ Basin Catalog (R2)    │         │  Durable Object      │
-                                                             │ • waf.firewall_events │         │  (1 DO / zone)       │
-                                                             │ • waf.canary_events   │         └──────────┬───────────┘
-                                                             │ • waf.http_requests   │                    │ Unique cluster
-                                                             │ • waf.verdicts        │                    ▼
-                                                             └──────────▲────────────┘         ┌──────────────────────────────┐
-                                                                        │ Basin SQL            │    InvestigationWorkflow     │
-                   ┌────────────────────────────────────────────────────┤ (Rollups, Hunts,     │ 1. Tier-1 RPC Judges         │
-                   │                                                    │  Ad-Hoc Explorer)    │ 2. step.sleep("2 minutes")   │
-         ┌─────────┴────────────┐                                       │                      │ 3. Hot D1 + Basin Enrichment │
-         │  CVEFeedSyncWorkflow │ (Cron: CISA KEV + Nuclei CVEs +       │                      │ 4. Tier-2 RPC Judges         │
-         │  + Retroactive Hunt  │  CF Intel -> D1/KV IOC store)         │                      │ 5. Conditional Workers AI    │
-         └─────────┬────────────┘                                       │                      │ 6. Ensemble -> D1 + Basin    │
-                   │                                                    │                      │ 7. waitForEvent (Override)   │
+                                                             │ (3 Streams, 4 Sinks,  │         │ (<=40 ev / <=60 KB   │
+                                                             │  3 Pipelines total)   │         │  <=220 KB sendBatch) │
+                                                             └──────────┬────────────┘         └──────────┬───────────┘
+                                                                        ▼                                 ▼
+                                                             ┌───────────────────────┐         ┌──────────────────────┐
+                                                             │ Basin Catalog (R2)    │         │  waf-analyzer-judge  │
+                                                             │ • waf.firewall_events │         │  Queue Consumer      │
+                                                             │ • waf.canary_events   │         │  (60-min D1 clusters │
+                                                             │ • waf.http_requests   │         │   + 5m reconciler)   │
+                                                             │ • waf.verdicts        │         └──────────┬───────────┘
+                                                             └──────────▲────────────┘                    │ Unique cluster
+                                                                        │                                 ▼
+                                                                        │ Basin SQL            ┌──────────────────────────────┐
+                   ┌────────────────────────────────────────────────────┤ (Ad-Hoc Explorer &   │  IncidentJudgementWorkflow   │
+                   │                                                    │  Retroactive Hunts)  │ 1. Load D1 Context & 7d IPs  │
+         ┌─────────┴────────────┐                                       │                      │ 2. 6 Deterministic Judges    │
+         │  CVEFeedSyncWorkflow │ (Cron every 4h: CISA KEV +            │                      │ 3. Tier-1 Clef (Conditional) │
+         │                      │  Nuclei CVEs -> D1 cve_intel)         │                      │ 4. Tier-2 Inkling (Escalated)│
+         └─────────┬────────────┘                                       │                      │ 5. Persist Verdict -> D1     │
+                   │                                                    │                      │ 6. Emit Verdict -> Basin     │
                    ▼                                                    │                      └──────────────┬───────────────┘
          ┌──────────────────────┐                                       │                                     ▼
          │  D1 Operational DB   │◄──────────────────────────────────────┴─────────────────────────────────────┘
-         │  • incidents         │   • 15-min population baseline rollups
-         │  • judge_votes       │   • 1h hot RayID security cache
-         │  • human_overrides   │   • 6h hot Canary IP summary
-         │  • cve_iocs / priors │   • account registry & token hashes
+         │  • incidents (7d)    │   • Exact 7d distinct-IP population baseline (over incidents)
+         │  • judge_evidence    │   • 1h hot RayID security cache (hot_ray_context)
+         │  • cve_intel         │   • 6h hot Canary IP summary (hot_canary_ips)
+         │  • managed_rule_cat. │   • 7d ingest/AI telemetry & worker_errors ring buffer
          └──────────▲───────────┘
                     │
          ┌──────────┴───────────┐
-         │  analyzer.<domain>   │  (Dashboard SPA + API Worker behind Cloudflare Access)
+         │  analyzer.<domain>   │  (Dashboard SPA + API Worker behind Cloudflare Access RS256 JWT)
+         │  admin.<domain>      │  (Admin Health Console + Customer Onboarding Kit)
          └──────────────────────┘
 ```
 
@@ -95,14 +97,14 @@ All architectural choices below are grounded in verified Cloudflare platform beh
 ## 4. Source Account Configuration
 
 ### 4.1 Account-Scoped Logpush Jobs (2 per Source Account)
-Use native **Logpush Filters (`filter`)** (free on Enterprise) + `filter_attack_traffic: true` (drops L7 DDoS floods before delivery) instead of paid Logpush SQL Transformers (`$0.04/GB` raw input).
+Use native **Logpush Filters (`filter`)** (free on Enterprise) instead of paid Logpush SQL Transformers (`$0.04/GB` raw input). Shipped job templates live in `onboarding/logpush/` and `onboarding/terraform/main.tf`:
 
-1. **`firewall_events` → `https://logpush.<domain>/v1/firewall-events?header_X-Ingest-Token=<TOKEN>`**
-   - `filter_attack_traffic: true`, `max_upload_bytes: 25000000`, `max_upload_records: 25000`, `timestamp_format: "rfc3339"`.
-   - Includes `ZoneName`, `Metadata`, `Ref`, `MatchIndex`, `WAFAttackScore`, `WAFSQLiAttackScore`, `WAFXSSAttackScore`, `WAFRCEAttackScore`, `WAFRequestSignatureCategories`, `WAFRequestSignatureRefs`, `LeakedCredentialCheckResult`, `AISecurityInjectionScore`.
+1. **`firewall_events` → `https://logpush.<domain>/v1/firewall-events?header_Authorization=Bearer%20<URL_ENCODED_SECRET>&header_X-Source-Account-Id=<ACCOUNT_ID>`**
+   - `max_upload_bytes: 5000000` (5 MB compressed), `max_upload_interval_seconds: 30`, `output_type: "ndjson"`, `timestamp_format: "rfc3339"`.
+   - Includes `ZoneName`, `Metadata`, `Ref`, `MatchIndex`, `WAFAttackScore`, `WAFSQLiAttackScore`, `WAFXSSAttackScore`, `WAFRCEAttackScore`, `LeakedCredentialCheckResult`, `AISecurityInjectionScore`.
 
-2. **`http_requests` → `https://logpush.<domain>/v1/http-requests?header_X-Ingest-Token=<TOKEN>`**
-   - `filter_attack_traffic: true`, projected to the ~32 security/fingerprint fields in `config/basin/http_requests.schema.json`.
+2. **`http_requests` → `https://logpush.<domain>/v1/http-requests?header_Authorization=Bearer%20<URL_ENCODED_SECRET>&header_X-Source-Account-Id=<ACCOUNT_ID>`**
+   - `max_upload_bytes: 5000000`, `max_upload_interval_seconds: 30`, projected to the ~33 security/fingerprint fields in `onboarding/logpush/http-requests-security.json`.
    - **Recommended `security_first` Logpush Filter** (~95% volume reduction vs raw traffic, cutting Basin Pipelines costs by ~75% while excluding unscored `0` rows):
      ```json
      {
@@ -137,20 +139,20 @@ Rules declare `requires_entitlement` tags (`bot_management`, `cloudforce_one_int
 ## 5. Ingestion Worker (`logpush.<domain>`)
 
 1. **Zone WAF Protection on Collector Host:**
-   - Custom rule on `logpush.<domain>` skips Managed WAF rules *(mandatory: log lines contain raw SQLi/XSS payloads that would otherwise trigger the collector's own WAF)* and rejects requests missing `X-Ingest-Token`.
-2. **Source Account Authentication & Probe Handling:**
-   - Maps `X-Ingest-Token` → verified `account_id` (cached in isolate memory, backed by D1).
-   - Responds `200 OK` immediately to Logpush's `{"content":"tests"}` destination validation probe.
+   - Custom rule on `logpush.<domain>` skips Managed WAF rules *(mandatory: log lines contain raw SQLi/XSS payloads that would otherwise trigger the collector's own WAF)* and rejects requests missing valid auth headers.
+2. **Authentication & Probe Handling (Single-Org Shared Secret):**
+   - Validates `Authorization: Bearer <SECRET>` (or `X-Ingest-Secret`) in constant time (`timingSafeEqualStr`) against `LOGPUSH_INGEST_SECRET` stored in **Cloudflare Secrets Store**, attributing events via `X-Source-Account-Id` (or `?account_id=` / `DEFAULT_ACCOUNT_ID`). *(If ever deployed across untrusted multi-tenant organizations, replace with per-account hashed tokens in D1.)*
+   - Peeks the first 2 bytes of the stream for gzip magic (`0x1f 0x8b`) and responds `200 OK` immediately to Logpush's `{"content":"tests"}` (and `"test"` / empty-body) validation probes without buffering the body.
 3. **Constant-Memory Streaming Pipeline (`< 35 MB` isolate RAM):**
-   - `req.body` → `DecompressionStream("gzip")` → `TextDecoderStream` → NDJSON line splitter.
-   - Normalizes `event_date`, `path_template` (UUIDs/integers → `:id`), and `canary_category`/`canary_severity` from `Ref`.
-   - Decrypts `Metadata.encrypted_matched_data` *only* when present.
-   - Flushes chunks of `<= 2,000 rows` or `<= 3.5 MB` to `env.FIREWALL_STREAM.send()` / `env.HTTP_STREAM.send()` (below Basin's 5 MB cap).
-4. **Hot-Path D1 Caches & Triage Fan-Out (In-Batch Deduplicated):**
-   - Deduplicates security-tagged `http_requests` (`SecurityRuleID !== "" || (SecurityRuleIDs?.length ?? 0) > 0`) by `(zone_name, rule_id, client_ip)` within each Logpush batch before writing to D1's 1-hour TTL `hot_ray_context` table, keeping D1 write volume proportional to unique incidents rather than raw scanner floods.
-   - Aggregates `canary:*` events per `(client_ip, canary_category)` within each batch before upserting D1's 6-hour rolling `hot_canary_ips` summary.
-   - Packs 40–50 Managed WAF events per message into `env.TRIAGE_QUEUE.sendBatch()`.
-   - **D1 Capacity Guard (10 GB per-DB hard limit):** Retain a rolling **7-day hot operational window** in D1 (full 30d+ history lives in Basin `waf.verdicts`), and shard D1 databases per source account once projected single-DB hot storage exceeds `7 GB` (Workers Paid includes 100,000 D1 databases free).
+   - `req.body` → gzip magic peek → optional `DecompressionStream("gzip")` → `TextDecoderStream` → incremental NDJSON line parser flushing in bounded micro-batches (`<= 1,000` records or `<= 2.5 MB` uncompressed per slice). Malformed NDJSON lines are counted, logged, and skipped without failing the batch.
+   - Normalizes `event_date`, `path_template` (UUIDs/integers/tokens → `:uuid`/`:id`/`:token`), and `canary_category`/`canary_severity` from `Ref`.
+   - Decrypts `Metadata.encrypted_matched_data` *only* when present and strips ciphertext from `extra_json` before persistence.
+   - Flushes chunks of `<= 4.2 MB` (`chunkByJsonBytes`) to `env.FIREWALL_STREAM.send()` / `env.HTTP_STREAM.send()` (below Basin's 5 MB hard cap), with 1 transient retry and structured `worker_errors` logging.
+4. **Hot-Path D1 Caches & Byte-Bounded Triage Fan-Out:**
+   - Deduplicates security-tagged `http_requests` (`SecurityRuleID !== "" || SecurityRuleIDs?.length > 0 || WAFAttackScore in 1..50`) by `(account_id, zone_name, rule_id, client_ip)` within each slice before upserting D1's 1-hour TTL `hot_ray_context` table.
+   - Aggregates `canary:*` / `ratelimit` / `l7ddos` / `leaked_cred` events per `(client_ip, canary_category)` within each slice before upserting D1's 6-hour rolling `hot_canary_ips` summary.
+   - Packs Managed WAF events (excluding non-WAF managed rulesets like AI Crawl Control) into `env.TRIAGE_QUEUE.sendBatch()` with strict byte bounds: `<= 40` events and `<= 60 KB` per message (`<= 115 KB` hard ceiling with queue-copy payload truncation, well under Queues' 128 KB/message cap), and `<= 100` messages / `<= 220 KB` total per `sendBatch()` call (well under Queues' 256 KB batch cap).
+   - **D1 Capacity Guard (10 GB per-DB hard limit):** A 30-minute cron prunes expired hot tables (`hot_ray_context`, `hot_canary_ips`, `incidents`, `judge_evidence`, `population_baseline`, `ingest_metrics_1m`, `ai_metrics_1m`, `worker_errors`) keeping a rolling **7-day hot operational window** in D1 while full 30d+ immutable history lives in Basin `waf.verdicts`. Shard D1 databases per source account if projected single-DB hot storage approaches `7 GB`.
 
 ---
 
@@ -174,18 +176,20 @@ Schemas and SQL live in `config/basin/`:
 
 ## 7. Orchestration, CVE Intel & Bayesian Judgement Ensemble
 
-### 7.1 Incident Coalescing & `InvestigationWorkflow`
-- **`IncidentCoalescer` Durable Object (SQLite, sharded `1 DO per zone`):**
-  - Fingerprints events by `SHA256(account_id | zone_name | rule_id | method | path_template | matched_var)`.
-  - Deduplicates scanner floods within a 10-minute window into 1 Workflow instance while incrementing `event_count` and storing up to 5 diverse sample `RayID`s.
-- **`InvestigationWorkflow` Steps (5–6 steps, `default_retention: "24 hours"`):**
-  1. `tier1-instant-judges`: Parallel RPC calls to `AttackScoreJudge` + `PayloadHeuristicJudge` + `CVEIntelJudge`.
-  2. `step.sleep("wait-for-enrichment", "2 minutes")` *(0 concurrency slots consumed)*.
-  3. `load-enrichment-context`: Reads D1 `hot_ray_context`, `hot_canary_ips`, and 24h population rollup (falls back to Basin SQL only on cache miss).
-  4. `tier2-enriched-judges`: Parallel RPC calls to `BotAndFingerprintJudge` + `CanaryReputationJudge` + `PopulationBaselineJudge`.
-  5. `tier3-workers-ai-judge` *(Conditional)*: Triggered only when `matched_data_decrypted` exists AND pre-LLM probability is uncertain (`0.20 <= p_pre <= 0.80`) OR directional conflict `kappa >= 0.45`. Uses `@cf/google/gemma-4-26b-a4b-it` (or `@cf/meta/llama-3.3-70b-instruct-fp8-fast`) via AI Gateway with strict JSON schema output.
-  6. `persist-verdict`: Computes ensemble posterior + confidence, writes to D1 + `env.VERDICTS_STREAM`, auto-drafts WAF Skip expression for high-confidence FPs.
-  7. `step.waitForEvent("analyst-decision", { timeout: "7 days" })` *(only for `NEEDS_REVIEW` / `LIKELY_FP` review items; 0 concurrency slots)*.
+### 7.1 Incident Clustering & `IncidentJudgementWorkflow`
+- **Queue-Driven 60-Minute Incident Clustering (`packages/judge-engine/src/cluster.ts`):**
+  - Strictly filters to Managed WAF events, collapses co-triggered rules on the same `RayID` (preserving OWASP sub-rule contributions and preferring terminal `949110` / HPKE-decrypted rules), and normalizes noisy scanner path variants (`/:any/.env`, `/:any/.git`, `/:exploit_payload`).
+  - Fingerprints incidents by `SHA256(account_id | zone_name | rule_id | canonical_path | client_ip | bucket60m)` into deterministic `inc_<24hex>` IDs.
+  - Upserts into D1 `incidents` (`ON CONFLICT(incident_id)`), updates `population_baseline` using exact `COUNT(DISTINCT client_ip)` over `incidents`, and spawns `IncidentJudgementWorkflow` via `createBatch` (25 per batch, with per-instance fallback tolerating `409 already exists`).
+  - A 5-minute scheduled reconciler (`reconcilePendingIncidents`) catches any `pending` incident missing a `workflow_instance_id`.
+- **`IncidentJudgementWorkflow` Steps (5 base steps + up to 2 conditional AI steps, `successRetention: "24 hours"`, `errorRetention: "3 days"`):**
+  0. `wait-for-http-enrichment`: On fresh Queue-triggered runs, executes `step.sleep("wait-for-http-enrichment", "45 seconds")` (consumes **0** Workflow concurrency slots) so async `http_requests` Logpush (30s interval) lands in D1 `hot_ray_context` before judging. Skipped on manual `forceAi` re-judges.
+  1. `load-d1-context`: Loads the full incident row (including `sample_query`, vector WAF sub-scores, `ai_injection_score`, `owasp_breakdown_json`, and edge/origin status), correlated D1 `hot_ray_context` (by `ray_id` or `dedup_key`), 6h `hot_canary_ips`, exact 7-day distinct-IP & distinct-ASN population stats from `incidents`, top 250 KEV-prioritized `cve_intel` rows, and persistent `rule_override_stats` (global, zone, and path scopes) — zero Basin SQL scans.
+  2. `run-deterministic-ensemble`: Runs all 6 deterministic judges (`AttackScoreJudge`, `PayloadHeuristicJudge`, `BotFingerprintJudge`, `CanaryReputationJudge`, `CVEIntelJudge`, `PopulationBaselineJudge`) and computes the preliminary empirical-Bayes posterior (using `owasp_breakdown_json` PL contributions for `949110`).
+  3. `run-tier1-clef-decision` *(Conditional)*: Triggered when `matched_data_decrypted` exists AND the deterministic posterior is uncertain/conflicting (or `forceAi` is requested). Invokes **`@cf/cloudflare/clef`** (`noul` / `choice` / `score`, calibrated probabilities, `$0` output tokens).
+  4. `run-tier2-inkling-reasoning` *(Conditional Escalation)*: Triggered only when Tier-1 + deterministic signals remain uncertain, conflicting, or high-exposure. Invokes **`@cf/thinkingmachines/inkling-2-small`** (`reasoning_effort: "low"`) for deep forensic rationale and narrow WAF exception hints.
+  5. `persist-d1-verdict`: Persists final posterior, confidence, conflict $\kappa$, `ray_ctx_hit` enrichment indicator, and `judge_evidence` rows into D1 (strictly preserving `decision_source = 'analyst_override'` precedence).
+  6. `emit-basin-verdict`: Streams an immutable verdict record to `env.VERDICTS_STREAM` → `waf.verdicts` Iceberg table. Analyst overrides from `analyzer.<domain>` also persist to `rule_override_stats` and append directly to `VERDICTS_STREAM` (with transient retry).
 
 ### 7.2 `CVEFeedSyncWorkflow` (Cron every 1–4 hours)
 - Pulls **CISA KEV** JSON + newly merged **Nuclei `http/cves/`** YAML matchers + external IP threat feeds into D1/KV.
@@ -196,7 +200,11 @@ Full default parameters live in `config/judges/ensemble.yaml` and `config/judges
 
 $$L = L_0(r, z) + \sum_{g=1}^{6} \text{clip}\!\left(\Delta L_g,\; L_g^{\min},\; L_g^{\max}\right), \qquad p = \sigma(L) = \frac{1}{1 + e^{-L}}$$
 
-- **Hierarchical Empirical Bayes Prior $L_0(r, z)$:** Starts from ruleset/paranoia-level priors (`0.85` CF Managed CVE, `0.70` CF Managed Generic, `0.55` OWASP PL1, `0.35` OWASP PL2, `0.15` OWASP PL3/4) and shrinks smoothly toward human override counts $(N_{\text{TP}}, N_{\text{FP}})$ globally ($m_1 = 8$) and per-zone ($m_2 = 5$).
+- **Hierarchical Empirical Bayes Prior $L_0(r, z, \text{path})$:** Starts from ruleset/paranoia-level priors (`0.85` CF Managed CVE, `0.70` CF Managed Generic, `0.55` OWASP PL1, `0.35` OWASP PL2, `0.15` OWASP PL3/4 — derived from actual `owasp_breakdown_json` PL contributions for `949110`) and shrinks smoothly toward non-expiring `rule_override_stats` counts $(N_{\text{TP}}, N_{\text{FP}})$ globally ($m_1 = 8$), per-zone ($m_2 = 5$), and per-zone+path ($m_3 = 3$).
+- **FP Tuning & WAF Exception Workbench (`analyzer.<domain>`):**
+  - Aggregates FP / Needs-Review candidates by `(zone_name, rule_id, path_template)` with `distinct_ips`, `distinct_asns`, and 7-day TP collision checks (`GET /api/fp-candidates`).
+  - Auto-drafts minimal, rule-scoped Cloudflare WAF Exceptions (targeting exact `rule_id` or contributing OWASP sub-rule IDs, never skipping an entire Managed Ruleset) in Wirefilter, Rulesets API JSON, and Terraform formats — automatically adding `cf.bot_management.score ge 50` when TP collisions exist.
+  - Simulates per-zone OWASP Paranoia Levels (`PL1–PL4`) and Anomaly Thresholds (`25 / 40 / 60`) over 7 days of additive `owasp_breakdown_json` data (`GET /api/owasp-advisor`), ranking top offending OWASP sub-rules.
 - **6 Orthogonal Evidence Groups:**
   1. `AttackScoreJudge` — Cap `[-2.0, +2.5]` (vector-aligned `WAFAttackScore`, abstains on `0`/`100`)
   2. `PayloadHeuristicJudge` + conditional `WorkersAIJudge` — Cap `[-2.5, +3.2]` (interpolated `0.35 / 0.65` when AI runs so the same payload is never double-counted)
@@ -217,9 +225,9 @@ $$L = L_0(r, z) + \sum_{g=1}^{6} \text{clip}\!\left(\Delta L_g,\; L_g^{\min},\; 
 
 ---
 
-## 8. First-Party Organization Judgement Logic Integration
+## 8. First-Party Customer Judgement Worker Integration Strategy
 
-Rather than running existing org-specific judgement logic as an opaque black-box proxy, analyze and incorporate custom domain rules natively into this application:
+Rather than running a customer's existing Judgement Worker as an opaque black-box proxy, we will **analyze its source code and incorporate its logic natively** into this application:
 
 ### Standard First-Party `JudgeResult` Contract
 ```ts
@@ -234,10 +242,10 @@ export interface JudgeResult {
 }
 ```
 
-### Custom Judge Integration Checklist
-1. **Signal Audit & Deduplication:** Map every custom signal against Groups 1–6. Merge overlapping checks (e.g., WAF scores, payload regexes, bot thresholds) into existing judges so signals are never double-counted.
-2. **Orthogonal Domain Extraction:** Place genuinely orthogonal organization-specific logic (e.g., internal route catalogs, proprietary auth headers, business-specific allowlists) into a dedicated first-party `WorkerEntrypoint` judge (**Evidence Group 7**) with its own bounded `llr_cap`.
-3. **Declarative Configuration:** Externalize thresholds, allowlists, and per-rule priors into `config/judges/` with Vitest unit tests preserving every critical edge case.
+### Customer Judge Ingestion Checklist
+1. **Signal Audit & Deduplication:** Map every signal in the customer's Worker against Groups 1–6. Merge overlapping checks (e.g., WAF scores, payload regexes, bot thresholds) into existing judges so signals are never double-counted.
+2. **Orthogonal Domain Extraction:** Move genuinely orthogonal customer-specific logic (e.g., internal route catalogs, proprietary auth headers, business-specific allowlists) into a dedicated first-party `WorkerEntrypoint` judge (**Evidence Group 7**) with its own bounded `llr_cap`.
+3. **Declarative Configuration:** Externalize customer thresholds, allowlists, and per-rule priors into `config/judges/` with Vitest unit tests preserving every critical edge case.
 4. **Shadow-Mode Replay:** Replay historical `waf.firewall_events` + `waf.http_requests` from Basin through the updated ensemble and compare against known analyst labels before promoting weights to production.
 
 ---
@@ -248,9 +256,9 @@ To support a fast single-account POC (`example.com`) followed by rollout across 
 
 - **Tool-Agnostic Specs (`deployments/` + `config/`):** Environment manifests (`deployments/*.yaml`), Canary rules (`config/canaries/*.yaml`), Basin schemas/SQL (`config/basin/`), and Judge parameters (`config/judges/`) contain **zero secrets** and **zero tool lock-in**.
 - **POC Toolchain (`cf` CLI):**
-  - All Worker packages use `"type": "module"` and programmatic `cloudflare.config.ts` (`defineConfig(({ mode }) => ...)` reading `deployments/<mode>.yaml` + `.generated/<mode>.infra.json`).
-  - `cf` CLI commands provision R2, Basin Catalog/Pipelines, D1, Queues, Logpush, and Canary Rulesets for initial rollout.
-- **Enterprise IaC Portability (Zero Rework):**
+  - All Worker packages use `"type": "module"` and programmatic `cloudflare.config.ts` backed by `deployments/load-manifest.mjs` reading `deployments/<WAF_ENV>.yaml` (default: `poc.example.yaml`). Set `WAF_ENV=<env>` or `WAF_MANIFEST=<path>` to target staging/production environments without modifying Worker configs.
+  - `cf` CLI commands provision R2, Basin Catalog/Pipelines, D1, Queues, Logpush, and Canary Rulesets.
+- **Organization Rollout (Zero Rework):**
   - If your organization standardizes on **Terraform v5.19+** (`cloudflare_r2_data_catalog`, `cloudflare_pipeline_*`, `cloudflare_logpush_job`, `cloudflare_ruleset`), add `infra/terraform/` reading the exact same `deployments/` and `config/` files.
   - If your team prefers **Wrangler**, add a lightweight manifest-to-`wrangler.jsonc` renderer.
 

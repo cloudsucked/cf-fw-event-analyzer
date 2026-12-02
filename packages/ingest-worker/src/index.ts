@@ -2,6 +2,7 @@ import {
   HpkeDecryptor,
   type RawFirewallEvent,
   type RawHttpRequestEvent,
+  type TriageEventItem,
   type TriageQueueMessage,
   chunkByJsonBytes,
   parseHpkeKeyring,
@@ -17,11 +18,22 @@ import {
   transformHttpRequestsBatch,
 } from "./transform";
 
-const TRIAGE_EVENTS_PER_MSG = 40;
+export const TRIAGE_EVENTS_PER_MSG = 40;
+export const TRIAGE_MAX_MSG_BYTES = 60_000; // <= 64 KB single Queue op billing tier & safely below 128 KB limit
+export const TRIAGE_HARD_MSG_BYTES = 115_000; // Hard safety ceiling below Cloudflare Queues 128 KB/message limit
+export const TRIAGE_MAX_BATCH_MESSAGES = 100; // Cloudflare Queues sendBatch max message count
+export const TRIAGE_MAX_BATCH_BYTES = 220_000; // Safely below Cloudflare Queues 256 KB sendBatch total limit
+
+const INGEST_SLICE_MAX_RECORDS = 1_000;
+const INGEST_SLICE_MAX_BYTES = 2_500_000; // ~2.5 MB uncompressed per streaming slice to keep isolate RAM low
+const MAX_JSON_ARRAY_BYTES = 16_000_000; // Safety guard for non-NDJSON single JSON array bodies
+
 const HOT_RAY_TTL_SECONDS = 3600; // 1 hour
 const HOT_CANARY_TTL_SECONDS = 6 * 3600; // 6 hours
 const INGEST_METRICS_TTL_SECONDS = 7 * 86400; // 7 days (supports 7d admin telemetry view)
 const D1_BATCH_CHUNK = 50;
+
+const utf8Encoder = new TextEncoder();
 
 // Isolate-level decryptor cache keyed by raw secret string (auto-invalidates on Secrets Store rotation)
 let cachedKeyringRaw: string | null = null;
@@ -62,61 +74,311 @@ async function isAuthorized(request: Request, env: IngestEnv): Promise<boolean> 
   return timingSafeEqualStr(provided, expected);
 }
 
-/**
- * Reads an HTTP body that may be gzip-compressed (via header or gzip magic bytes 0x1f 0x8b)
- * or uncompressed plain text / NDJSON.
- */
-async function readBodyText(request: Request): Promise<{ text: string; rawBytes: number }> {
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength === 0) return { text: "", rawBytes: 0 };
-  const bytes = new Uint8Array(buf);
-  const hasGzipMagic = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
-  const contentEncoding = (request.headers.get("content-encoding") ?? "").toLowerCase();
+function isLogpushProbeObject(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length > 2) return false;
+  // Cloudflare Logpush ownership validation probe sends `{"content":"tests"}`
+  // (also accept legacy `"test"` for backwards compatibility with internal tests/scripts).
+  return obj.content === "tests" || obj.content === "test";
+}
 
-  if (hasGzipMagic || contentEncoding.includes("gzip")) {
-    try {
-      const ds = new DecompressionStream("gzip");
-      const stream = new Blob([bytes]).stream().pipeThrough(ds);
-      return { text: await new Response(stream).text(), rawBytes: buf.byteLength };
-    } catch {
-      // Logpush validation sometimes sends plain text with a gzip header
-      return { text: new TextDecoder().decode(bytes), rawBytes: buf.byteLength };
-    }
-  }
-  return { text: new TextDecoder().decode(bytes), rawBytes: buf.byteLength };
+interface StreamParseResult {
+  isTestProbe: boolean;
+  probeReason: "empty_body" | "validation_probe" | null;
+  rawBytes: number;
+  uncompressedBytes: number;
+  receivedRecords: number;
+  malformedLines: number;
+  firstMalformedSample: string | null;
 }
 
 /**
- * Parses NDJSON or JSON array body; detects Cloudflare Logpush ownership test probes
- * (`{"content":"test"}`).
+ * Streams an HTTP body (gzip-compressed or plain UTF-8 NDJSON / JSON array) in bounded
+ * micro-batches (`<= INGEST_SLICE_MAX_RECORDS` or `<= INGEST_SLICE_MAX_BYTES`), keeping
+ * Worker isolate memory constant even for 5 MB+ gzipped Logpush uploads.
+ *
+ * Detects gzip via magic bytes (`0x1f 0x8b`) on the first 2 bytes of the stream so plain-text
+ * Logpush validation probes (`{"content":"tests"}`) sent with `Content-Encoding: gzip` are
+ * decoded cleanly without buffering the full body.
  */
-function parseRecords<T>(text: string): { isTestProbe: boolean; records: T[] } {
-  const trimmed = text.trim();
-  if (!trimmed) return { isTestProbe: true, records: [] };
-
-  // Single JSON array support
-  if (trimmed.startsWith("[")) {
-    const arr = JSON.parse(trimmed) as unknown;
-    if (Array.isArray(arr)) return { isTestProbe: false, records: arr as T[] };
-    return { isTestProbe: false, records: [] };
+async function streamRequestRecords<T>(
+  request: Request,
+  route: string,
+  onSlice: (records: T[]) => Promise<void>,
+): Promise<StreamParseResult> {
+  if (!request.body) {
+    console.info(`waf-analyzer-ingest: empty body received on ${route} (treated as test probe)`);
+    return {
+      isTestProbe: true,
+      probeReason: "empty_body",
+      rawBytes: 0,
+      uncompressedBytes: 0,
+      receivedRecords: 0,
+      malformedLines: 0,
+      firstMalformedSample: null,
+    };
   }
 
-  const lines = trimmed.split(/\r?\n/);
-  const records: T[] = [];
-  for (const line of lines) {
-    const s = line.trim();
-    if (!s) continue;
-    try {
-      const parsed = JSON.parse(s) as Record<string, unknown>;
-      if (lines.length === 1 && parsed && parsed.content === "test" && Object.keys(parsed).length <= 2) {
-        return { isTestProbe: true, records: [] };
-      }
-      records.push(parsed as T);
-    } catch {
-      // Skip malformed line without failing the entire Logpush batch
+  const rawReader = request.body.getReader();
+  const headChunks: Uint8Array[] = [];
+  let headBytes = 0;
+  let eofDuringPeek = false;
+
+  while (headBytes < 2) {
+    const { done, value } = await rawReader.read();
+    if (done) {
+      eofDuringPeek = true;
+      break;
+    }
+    if (value && value.byteLength > 0) {
+      headChunks.push(value);
+      headBytes += value.byteLength;
     }
   }
-  return { isTestProbe: false, records };
+
+  if (headBytes === 0) {
+    rawReader.releaseLock();
+    console.info(`waf-analyzer-ingest: zero-byte body received on ${route} (treated as test probe)`);
+    return {
+      isTestProbe: true,
+      probeReason: "empty_body",
+      rawBytes: 0,
+      uncompressedBytes: 0,
+      receivedRecords: 0,
+      malformedLines: 0,
+      firstMalformedSample: null,
+    };
+  }
+
+  // Extract first two bytes across potentially fragmented initial chunks
+  let b0 = 0;
+  let b1 = 0;
+  if (headChunks[0].byteLength >= 2) {
+    b0 = headChunks[0][0];
+    b1 = headChunks[0][1];
+  } else {
+    b0 = headChunks[0][0];
+    b1 = headChunks[1]?.[0] ?? 0;
+  }
+  const hasGzipMagic = headBytes >= 2 && b0 === 0x1f && b1 === 0x8b;
+
+  let rawBytes = 0;
+  let uncompressedBytes = 0;
+
+  let headIdx = 0;
+  const rawStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (headIdx < headChunks.length) {
+        const chunk = headChunks[headIdx++];
+        rawBytes += chunk.byteLength;
+        controller.enqueue(chunk);
+        if (headIdx === headChunks.length && eofDuringPeek) {
+          controller.close();
+          rawReader.releaseLock();
+        }
+        return;
+      }
+      if (eofDuringPeek) {
+        controller.close();
+        rawReader.releaseLock();
+        return;
+      }
+      const { done, value } = await rawReader.read();
+      if (done) {
+        controller.close();
+        rawReader.releaseLock();
+      } else if (value && value.byteLength > 0) {
+        rawBytes += value.byteLength;
+        controller.enqueue(value);
+      }
+    },
+    cancel(reason) {
+      return rawReader.cancel(reason);
+    },
+  });
+
+  const byteStream: ReadableStream<Uint8Array> = hasGzipMagic
+    ? rawStream.pipeThrough(new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>)
+    : rawStream;
+
+  const countingByteStream = byteStream.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        uncompressedBytes += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+
+  const textReader = countingByteStream
+    .pipeThrough(new TextDecoderStream("utf-8") as unknown as ReadableWritablePair<string, Uint8Array>)
+    .getReader();
+
+  let format: "unknown" | "ndjson" | "json_array" = "unknown";
+  let arrayBuf = "";
+  let carry = "";
+  let sliceRecords: T[] = [];
+  let sliceChars = 0;
+  let receivedRecords = 0;
+  let malformedLines = 0;
+  let firstMalformedSample: string | null = null;
+  let totalNonEmptyLines = 0;
+  let probeCandidateSeen = false;
+  let seenNonProbe = false;
+
+  const flushSlice = async (): Promise<void> => {
+    if (sliceRecords.length === 0) return;
+    const batch = sliceRecords;
+    sliceRecords = [];
+    sliceChars = 0;
+    await onSlice(batch);
+  };
+
+  const processNdjsonLine = async (rawLine: string): Promise<void> => {
+    const line = rawLine.trim();
+    if (!line) return;
+    totalNonEmptyLines += 1;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (!seenNonProbe && !probeCandidateSeen && totalNonEmptyLines === 1 && isLogpushProbeObject(parsed)) {
+        probeCandidateSeen = true;
+        return;
+      }
+      seenNonProbe = true;
+      sliceRecords.push(parsed as T);
+      sliceChars += line.length;
+      receivedRecords += 1;
+      if (sliceRecords.length >= INGEST_SLICE_MAX_RECORDS || sliceChars >= INGEST_SLICE_MAX_BYTES) {
+        await flushSlice();
+      }
+    } catch {
+      malformedLines += 1;
+      if (!firstMalformedSample) {
+        firstMalformedSample = line.slice(0, 120);
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await textReader.read();
+      if (done) break;
+      if (!value) continue;
+
+      if (format === "unknown") {
+        carry += value;
+        const trimmedStart = carry.trimStart();
+        if (!trimmedStart) {
+          // Whitespace only so far — keep carry tiny
+          carry = "";
+          continue;
+        }
+        if (trimmedStart.startsWith("[")) {
+          format = "json_array";
+          arrayBuf = trimmedStart;
+          carry = "";
+          if (arrayBuf.length > MAX_JSON_ARRAY_BYTES) {
+            throw new Error(`JSON array body exceeds ${MAX_JSON_ARRAY_BYTES} bytes; use NDJSON streaming.`);
+          }
+          continue;
+        }
+        format = "ndjson";
+        // Fall through to process `carry` as NDJSON
+      } else if (format === "json_array") {
+        arrayBuf += value;
+        if (arrayBuf.length > MAX_JSON_ARRAY_BYTES) {
+          throw new Error(`JSON array body exceeds ${MAX_JSON_ARRAY_BYTES} bytes; use NDJSON streaming.`);
+        }
+        continue;
+      } else {
+        carry += value;
+      }
+
+      // Split complete NDJSON lines while keeping trailing partial line in `carry`
+      let start = 0;
+      while (true) {
+        const nl = carry.indexOf("\n", start);
+        if (nl === -1) break;
+        const line = carry.slice(start, nl);
+        start = nl + 1;
+        await processNdjsonLine(line);
+      }
+      if (start > 0) {
+        carry = carry.slice(start);
+      }
+    }
+  } finally {
+    textReader.releaseLock();
+  }
+
+  if (format === "json_array") {
+    const arr = JSON.parse(arrayBuf) as unknown;
+    if (Array.isArray(arr)) {
+      for (let i = 0; i < arr.length; i += INGEST_SLICE_MAX_RECORDS) {
+        const slice = arr.slice(i, i + INGEST_SLICE_MAX_RECORDS) as T[];
+        receivedRecords += slice.length;
+        await onSlice(slice);
+      }
+    }
+    return {
+      isTestProbe: false,
+      probeReason: null,
+      rawBytes,
+      uncompressedBytes,
+      receivedRecords,
+      malformedLines,
+      firstMalformedSample,
+    };
+  }
+
+  // Process any trailing line without newline
+  if (carry.trim().length > 0) {
+    await processNdjsonLine(carry);
+  }
+  await flushSlice();
+
+  if (malformedLines > 0) {
+    console.warn(
+      `waf-analyzer-ingest: skipped ${malformedLines} malformed NDJSON line(s) on ${route} (sample="${firstMalformedSample ?? ""}")`,
+    );
+  }
+
+  if (!seenNonProbe && probeCandidateSeen && malformedLines === 0) {
+    return {
+      isTestProbe: true,
+      probeReason: "validation_probe",
+      rawBytes,
+      uncompressedBytes,
+      receivedRecords: 0,
+      malformedLines: 0,
+      firstMalformedSample: null,
+    };
+  }
+
+  if (totalNonEmptyLines === 0) {
+    console.info(`waf-analyzer-ingest: whitespace-only body received on ${route} (treated as test probe)`);
+    return {
+      isTestProbe: true,
+      probeReason: "empty_body",
+      rawBytes,
+      uncompressedBytes,
+      receivedRecords: 0,
+      malformedLines: 0,
+      firstMalformedSample: null,
+    };
+  }
+
+  return {
+    isTestProbe: false,
+    probeReason: null,
+    rawBytes,
+    uncompressedBytes,
+    receivedRecords,
+    malformedLines,
+    firstMalformedSample,
+  };
 }
 
 async function upsertCanaryRollups(db: D1Database, rollups: CanaryRollupItem[]): Promise<void> {
@@ -138,7 +400,18 @@ async function upsertCanaryRollups(db: D1Database, rollups: CanaryRollupItem[]):
         WHEN hot_canary_ips.expires_at < unixepoch() THEN excluded.hit_count
         ELSE hot_canary_ips.hit_count + excluded.hit_count
       END,
-      zones_json = excluded.zones_json,
+      zones_json = CASE
+        WHEN hot_canary_ips.expires_at < unixepoch() THEN excluded.zones_json
+        ELSE COALESCE(
+          (SELECT json_group_array(v) FROM (
+             SELECT value AS v FROM json_each(hot_canary_ips.zones_json)
+             UNION
+             SELECT value AS v FROM json_each(excluded.zones_json)
+             LIMIT 20
+           )),
+          excluded.zones_json
+        )
+      END,
       last_rule_ref = COALESCE(excluded.last_rule_ref, hot_canary_ips.last_rule_ref),
       last_seen_ts = MAX(hot_canary_ips.last_seen_ts, excluded.last_seen_ts),
       expires_at = excluded.expires_at
@@ -214,27 +487,169 @@ async function upsertHotRayContexts(db: D1Database, items: HotRayContextItem[]):
   }
 }
 
-async function sendTriageQueueBatches(
-  queue: Queue<TriageQueueMessage>,
-  items: ReturnType<typeof Array.prototype.slice>,
-): Promise<number> {
-  if (items.length === 0) return 0;
-  const nowIso = new Date().toISOString();
-  const messages: MessageSendRequest<TriageQueueMessage>[] = [];
-  for (let i = 0; i < items.length; i += TRIAGE_EVENTS_PER_MSG) {
-    messages.push({
-      body: {
-        schemaVersion: 1,
-        receivedAt: nowIso,
-        events: items.slice(i, i + TRIAGE_EVENTS_PER_MSG),
+function truncateUtf8String(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const suffix = "...[truncated]";
+  return value.slice(0, Math.max(0, maxChars - suffix.length)) + suffix;
+}
+
+/**
+ * Ensures a single triage event can never exceed Cloudflare Queues' 128 KB per-message limit.
+ * Full un-truncated payloads remain preserved in Basin `waf.firewall_events`.
+ */
+function boundTriageEventForQueue(
+  item: TriageEventItem,
+  maxBytes = TRIAGE_HARD_MSG_BYTES - 1024,
+): { event: TriageEventItem; bytes: number } {
+  const initialBytes = utf8Encoder.encode(JSON.stringify(item)).byteLength;
+  if (initialBytes <= maxBytes) {
+    return { event: item, bytes: initialBytes };
+  }
+
+  let bounded: TriageEventItem = { ...item };
+  if (bounded.matched_data_decrypted && bounded.matched_data_decrypted.length > 16_000) {
+    bounded.matched_data_decrypted = truncateUtf8String(bounded.matched_data_decrypted, 16_000);
+  }
+  if (bounded.query && bounded.query.length > 4_000) {
+    bounded.query = truncateUtf8String(bounded.query, 4_000);
+  }
+  if (bounded.path && bounded.path.length > 2_000) {
+    bounded.path = truncateUtf8String(bounded.path, 2_000);
+  }
+  if (bounded.user_agent && bounded.user_agent.length > 1_000) {
+    bounded.user_agent = truncateUtf8String(bounded.user_agent, 1_000);
+  }
+
+  let bytes = utf8Encoder.encode(JSON.stringify(bounded)).byteLength;
+  if (bytes > maxBytes && bounded.matched_data_decrypted) {
+    bounded = {
+      ...bounded,
+      matched_data_decrypted: truncateUtf8String(bounded.matched_data_decrypted, 2_000),
+    };
+    bytes = utf8Encoder.encode(JSON.stringify(bounded)).byteLength;
+  }
+  if (bytes > maxBytes && bounded.owasp_subrules && bounded.owasp_subrules.length > 20) {
+    bounded = {
+      ...bounded,
+      owasp_subrules: bounded.owasp_subrules.slice(0, 20),
+    };
+    bytes = utf8Encoder.encode(JSON.stringify(bounded)).byteLength;
+  }
+  return { event: bounded, bytes };
+}
+
+export interface PackedQueueMessage {
+  request: MessageSendRequest<TriageQueueMessage>;
+  bytes: number;
+}
+
+/**
+ * Packs Managed WAF triage events into Queue messages bounded by both event count
+ * (`<= TRIAGE_EVENTS_PER_MSG`) and serialized UTF-8 byte size (`<= TRIAGE_MAX_MSG_BYTES`,
+ * hard ceiling `<= TRIAGE_HARD_MSG_BYTES` safely below Cloudflare Queues' 128 KB/message cap).
+ */
+export function packTriageQueueMessages(
+  items: TriageEventItem[],
+  receivedAt = new Date().toISOString(),
+  maxEventsPerMsg = TRIAGE_EVENTS_PER_MSG,
+  maxMsgBytes = TRIAGE_MAX_MSG_BYTES,
+): PackedQueueMessage[] {
+  if (items.length === 0) return [];
+  const envelopeBytes = utf8Encoder.encode(
+    JSON.stringify({ schemaVersion: 1, receivedAt, events: [] }),
+  ).byteLength;
+
+  const packed: PackedQueueMessage[] = [];
+  let currentEvents: TriageEventItem[] = [];
+  let currentBytes = envelopeBytes;
+
+  for (const rawItem of items) {
+    const { event, bytes: eventBytes } = boundTriageEventForQueue(rawItem);
+    const addedBytes = eventBytes + (currentEvents.length > 0 ? 1 : 0); // JSON comma separator
+
+    if (
+      currentEvents.length > 0 &&
+      (currentEvents.length >= maxEventsPerMsg || currentBytes + addedBytes > maxMsgBytes)
+    ) {
+      packed.push({
+        request: {
+          body: {
+            schemaVersion: 1,
+            receivedAt,
+            events: currentEvents,
+          },
+        },
+        bytes: currentBytes,
+      });
+      currentEvents = [event];
+      currentBytes = envelopeBytes + eventBytes;
+    } else {
+      currentEvents.push(event);
+      currentBytes += addedBytes;
+    }
+  }
+
+  if (currentEvents.length > 0) {
+    packed.push({
+      request: {
+        body: {
+          schemaVersion: 1,
+          receivedAt,
+          events: currentEvents,
+        },
       },
+      bytes: currentBytes,
     });
   }
-  // Cloudflare Queues sendBatch limit is 100 messages per call
-  for (let i = 0; i < messages.length; i += 100) {
-    await queue.sendBatch(messages.slice(i, i + 100));
+
+  return packed;
+}
+
+/**
+ * Chunks packed Queue messages into `sendBatch` calls respecting BOTH Cloudflare Queues limits:
+ * `<= 100` messages AND `<= 220 KB` total serialized bytes (safely below the 256 KB hard limit).
+ */
+export function chunkQueueSendBatches(
+  messages: PackedQueueMessage[],
+  maxBatchMessages = TRIAGE_MAX_BATCH_MESSAGES,
+  maxBatchBytes = TRIAGE_MAX_BATCH_BYTES,
+): MessageSendRequest<TriageQueueMessage>[][] {
+  if (messages.length === 0) return [];
+  const batches: MessageSendRequest<TriageQueueMessage>[][] = [];
+  let currentBatch: MessageSendRequest<TriageQueueMessage>[] = [];
+  let currentBytes = 0;
+
+  for (const msg of messages) {
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length >= maxBatchMessages || currentBytes + msg.bytes > maxBatchBytes)
+    ) {
+      batches.push(currentBatch);
+      currentBatch = [msg.request];
+      currentBytes = msg.bytes;
+    } else {
+      currentBatch.push(msg.request);
+      currentBytes += msg.bytes;
+    }
   }
-  return messages.length;
+
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
+  }
+  return batches;
+}
+
+async function sendTriageQueueBatches(
+  queue: Queue<TriageQueueMessage>,
+  items: TriageEventItem[],
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const packed = packTriageQueueMessages(items);
+  const batches = chunkQueueSendBatches(packed);
+  for (const batch of batches) {
+    await queue.sendBatch(batch);
+  }
+  return packed.length;
 }
 
 interface IngestMetricAccum {
@@ -243,6 +658,7 @@ interface IngestMetricAccum {
   dataset: "firewall_events" | "http_requests";
   batches: number;
   records: number;
+  malformedLines: number;
   bytesRaw: number;
   bytesUncompressed: number;
   decryptedOk: number;
@@ -263,13 +679,14 @@ async function upsertIngestMetrics(
   const stmt = db.prepare(`
     INSERT INTO ingest_metrics_1m (
       bucket_minute, account_id, zone_name, dataset,
-      batches, records, bytes_raw, bytes_uncompressed,
+      batches, records, malformed_lines, bytes_raw, bytes_uncompressed,
       decrypted_ok, decrypted_fail, canary_hits, triage_queued,
       last_seen_ts, expires_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
     ON CONFLICT(bucket_minute, account_id, zone_name, dataset) DO UPDATE SET
       batches = batches + excluded.batches,
       records = records + excluded.records,
+      malformed_lines = malformed_lines + excluded.malformed_lines,
       bytes_raw = bytes_raw + excluded.bytes_raw,
       bytes_uncompressed = bytes_uncompressed + excluded.bytes_uncompressed,
       decrypted_ok = decrypted_ok + excluded.decrypted_ok,
@@ -292,6 +709,7 @@ async function upsertIngestMetrics(
             m.dataset,
             m.batches,
             m.records,
+            m.malformedLines,
             m.bytesRaw,
             m.bytesUncompressed,
             m.decryptedOk,
@@ -309,7 +727,8 @@ async function upsertIngestMetrics(
   }
 }
 
-function buildFirewallMetrics(
+function accumulateFirewallMetrics(
+  byKey: Map<string, IngestMetricAccum>,
   basinRows: Array<{
     account_id: string;
     zone_name: string;
@@ -318,13 +737,7 @@ function buildFirewallMetrics(
     canary_category?: string | null;
   }>,
   triageItems: Array<{ account_id: string; zone_name: string }>,
-  rawBytes: number,
-  uncompressedBytes: number,
-  decryptFailedCount: number,
-): IngestMetricAccum[] {
-  const byKey = new Map<string, IngestMetricAccum>();
-  const totalRows = Math.max(basinRows.length, 1);
-
+): void {
   for (const row of basinRows) {
     const key = `${row.account_id}|${row.zone_name}`;
     let m = byKey.get(key);
@@ -335,6 +748,7 @@ function buildFirewallMetrics(
         dataset: "firewall_events",
         batches: 1,
         records: 0,
+        malformedLines: 0,
         bytesRaw: 0,
         bytesUncompressed: 0,
         decryptedOk: 0,
@@ -354,34 +768,12 @@ function buildFirewallMetrics(
     const m = byKey.get(key);
     if (m) m.triageQueued += 1;
   }
-
-  const list = Array.from(byKey.values());
-  let remainingRaw = rawBytes;
-  let remainingUncomp = uncompressedBytes;
-  let remainingFail = decryptFailedCount;
-
-  list.forEach((m, idx) => {
-    const isLast = idx === list.length - 1;
-    const share = m.records / totalRows;
-    m.bytesRaw = isLast ? remainingRaw : Math.round(rawBytes * share);
-    m.bytesUncompressed = isLast ? remainingUncomp : Math.round(uncompressedBytes * share);
-    m.decryptedFail = isLast ? remainingFail : Math.round(decryptFailedCount * share);
-    remainingRaw = Math.max(0, remainingRaw - m.bytesRaw);
-    remainingUncomp = Math.max(0, remainingUncomp - m.bytesUncompressed);
-    remainingFail = Math.max(0, remainingFail - m.decryptedFail);
-  });
-
-  return list;
 }
 
-function buildHttpMetrics(
+function accumulateHttpMetrics(
+  byKey: Map<string, IngestMetricAccum>,
   basinRows: Array<{ account_id: string; zone_name: string }>,
-  rawBytes: number,
-  uncompressedBytes: number,
-): IngestMetricAccum[] {
-  const byKey = new Map<string, IngestMetricAccum>();
-  const totalRows = Math.max(basinRows.length, 1);
-
+): void {
   for (const row of basinRows) {
     const key = `${row.account_id}|${row.zone_name}`;
     let m = byKey.get(key);
@@ -392,6 +784,7 @@ function buildHttpMetrics(
         dataset: "http_requests",
         batches: 1,
         records: 0,
+        malformedLines: 0,
         bytesRaw: 0,
         bytesUncompressed: 0,
         decryptedOk: 0,
@@ -403,17 +796,37 @@ function buildHttpMetrics(
     }
     m.records += 1;
   }
+}
 
+function finalizeIngestMetrics(
+  byKey: Map<string, IngestMetricAccum>,
+  rawBytes: number,
+  uncompressedBytes: number,
+  decryptFailedCount = 0,
+  malformedLines = 0,
+): IngestMetricAccum[] {
   const list = Array.from(byKey.values());
+  const totalRows = Math.max(
+    list.reduce((sum, m) => sum + m.records, 0),
+    1,
+  );
+
   let remainingRaw = rawBytes;
   let remainingUncomp = uncompressedBytes;
+  let remainingFail = decryptFailedCount;
+  let remainingMalformed = malformedLines;
+
   list.forEach((m, idx) => {
     const isLast = idx === list.length - 1;
     const share = m.records / totalRows;
     m.bytesRaw = isLast ? remainingRaw : Math.round(rawBytes * share);
     m.bytesUncompressed = isLast ? remainingUncomp : Math.round(uncompressedBytes * share);
+    m.decryptedFail = isLast ? remainingFail : Math.round(decryptFailedCount * share);
+    m.malformedLines = isLast ? remainingMalformed : Math.round(malformedLines * share);
     remainingRaw = Math.max(0, remainingRaw - m.bytesRaw);
     remainingUncomp = Math.max(0, remainingUncomp - m.bytesUncompressed);
+    remainingFail = Math.max(0, remainingFail - m.decryptedFail);
+    remainingMalformed = Math.max(0, remainingMalformed - m.malformedLines);
   });
 
   return list;
@@ -453,127 +866,187 @@ export default {
         env.DEFAULT_ACCOUNT_ID;
 
       if (url.pathname === "/v1/firewall-events") {
-        stage = "parse_firewall_body";
-        const { text, rawBytes } = await readBodyText(request);
-        const { isTestProbe, records } = parseRecords<RawFirewallEvent>(text);
-        recordCount = records.length;
-        if (isTestProbe) {
-          return jsonResponse({ ok: true, testProbe: true, accepted: 0 });
-        }
-
-        stage = "hpke_transform";
+        stage = "init_hpke_decryptor";
         const decryptor = await getDecryptor(env);
-        const { basinRows, canaryRollups, triageItems, decryptedCount, decryptFailedCount } =
-          await transformFirewallBatch(records, accountIdHint, decryptor);
+        const metricsByKey = new Map<string, IngestMetricAccum>();
 
-        // 1. Write to Basin firewall_events_stream in <= 4.2 MB chunks (with transient retry)
-        stage = "basin_firewall_stream_send";
-        const chunks = chunkByJsonBytes(basinRows);
-        for (const chunk of chunks) {
-          const { retried, firstError } = await retryOnceOnTransient(() =>
-            env.FIREWALL_STREAM.send(chunk as unknown as Record<string, unknown>[]),
-          );
-          if (retried && firstError) {
-            await recordWorkerError(env.OPS_DB, {
-              worker: "waf-analyzer-ingest",
-              stage,
-              route: url.pathname,
-              httpStatus: 200,
-              rayId,
-              error: firstError,
-              recovered: true,
-              metadata: { dataset: "firewall_events", chunkRows: chunk.length, totalRecords: recordCount },
-            });
-          }
-        }
+        let totalStreamed = 0;
+        let totalDecrypted = 0;
+        let totalDecryptFailed = 0;
+        let totalCanaryRollups = 0;
+        let totalTriageQueued = 0;
+        let totalTriageMessages = 0;
 
-        // 2. Upsert D1 hot canary cache, ingest telemetry rollup & fan out Managed WAF triage queue
-        stage = "d1_and_triage_queue";
-        const metrics = buildFirewallMetrics(
-          basinRows,
-          triageItems,
-          rawBytes,
-          text.length,
-          decryptFailedCount,
+        stage = "parse_firewall_body";
+        const parseStats = await streamRequestRecords<RawFirewallEvent>(
+          request,
+          url.pathname,
+          async (sliceRecords) => {
+            recordCount += sliceRecords.length;
+
+            stage = "hpke_transform";
+            const { basinRows, canaryRollups, triageItems, decryptedCount, decryptFailedCount } =
+              await transformFirewallBatch(sliceRecords, accountIdHint, decryptor);
+
+            totalStreamed += basinRows.length;
+            totalDecrypted += decryptedCount;
+            totalDecryptFailed += decryptFailedCount;
+            totalCanaryRollups += canaryRollups.length;
+            totalTriageQueued += triageItems.length;
+            accumulateFirewallMetrics(metricsByKey, basinRows, triageItems);
+
+            // 1. Write to Basin firewall_events_stream in <= 4.2 MB chunks (with transient retry)
+            stage = "basin_firewall_stream_send";
+            const chunks = chunkByJsonBytes(basinRows);
+            for (const chunk of chunks) {
+              const { retried, firstError } = await retryOnceOnTransient(() =>
+                env.FIREWALL_STREAM.send(chunk as unknown as Record<string, unknown>[]),
+              );
+              if (retried && firstError) {
+                await recordWorkerError(env.OPS_DB, {
+                  worker: "waf-analyzer-ingest",
+                  stage,
+                  route: url.pathname,
+                  httpStatus: 200,
+                  rayId,
+                  error: firstError,
+                  recovered: true,
+                  metadata: { dataset: "firewall_events", chunkRows: chunk.length, totalRecords: recordCount },
+                });
+              }
+            }
+
+            // 2. Upsert D1 hot canary cache & fan out byte-bounded Managed WAF triage queue
+            stage = "d1_and_triage_queue";
+            const [, queueRes] = await Promise.all([
+              upsertCanaryRollups(env.OPS_DB, canaryRollups),
+              retryOnceOnTransient(() => sendTriageQueueBatches(env.TRIAGE_QUEUE, triageItems)),
+            ]);
+            totalTriageMessages += queueRes.result;
+            if (queueRes.retried && queueRes.firstError) {
+              await recordWorkerError(env.OPS_DB, {
+                worker: "waf-analyzer-ingest",
+                stage: "triage_queue_send",
+                route: url.pathname,
+                httpStatus: 200,
+                rayId,
+                error: queueRes.firstError,
+                recovered: true,
+                metadata: { triageItems: triageItems.length },
+              });
+            }
+
+            stage = "parse_firewall_body";
+          },
         );
-        const [, , queueRes] = await Promise.all([
-          upsertCanaryRollups(env.OPS_DB, canaryRollups),
-          upsertIngestMetrics(env.OPS_DB, metrics),
-          retryOnceOnTransient(() => sendTriageQueueBatches(env.TRIAGE_QUEUE, triageItems)),
-        ]);
-        if (queueRes.retried && queueRes.firstError) {
-          await recordWorkerError(env.OPS_DB, {
-            worker: "waf-analyzer-ingest",
-            stage: "triage_queue_send",
-            route: url.pathname,
-            httpStatus: 200,
-            rayId,
-            error: queueRes.firstError,
-            recovered: true,
-            metadata: { triageItems: triageItems.length },
+
+        if (parseStats.isTestProbe) {
+          return jsonResponse({
+            ok: true,
+            testProbe: true,
+            probeReason: parseStats.probeReason,
+            accepted: 0,
           });
         }
+
+        stage = "ingest_metrics_upsert";
+        const metrics = finalizeIngestMetrics(
+          metricsByKey,
+          parseStats.rawBytes,
+          parseStats.uncompressedBytes,
+          totalDecryptFailed,
+          parseStats.malformedLines,
+        );
+        await upsertIngestMetrics(env.OPS_DB, metrics);
 
         return jsonResponse({
           ok: true,
           dataset: "firewall_events",
-          received: records.length,
-          streamed: basinRows.length,
-          decryptedPayloads: decryptedCount,
-          decryptFailed: decryptFailedCount,
-          canaryRollups: canaryRollups.length,
-          triageQueuedEvents: triageItems.length,
-          triageQueueMessages: queueRes.result,
+          received: parseStats.receivedRecords,
+          malformedLines: parseStats.malformedLines,
+          streamed: totalStreamed,
+          decryptedPayloads: totalDecrypted,
+          decryptFailed: totalDecryptFailed,
+          canaryRollups: totalCanaryRollups,
+          triageQueuedEvents: totalTriageQueued,
+          triageQueueMessages: totalTriageMessages,
         });
       }
 
       if (url.pathname === "/v1/http-requests") {
+        const metricsByKey = new Map<string, IngestMetricAccum>();
+        let totalStreamed = 0;
+        let totalHotRays = 0;
+
         stage = "parse_http_body";
-        const { text, rawBytes } = await readBodyText(request);
-        const { isTestProbe, records } = parseRecords<RawHttpRequestEvent>(text);
-        recordCount = records.length;
-        if (isTestProbe) {
-          return jsonResponse({ ok: true, testProbe: true, accepted: 0 });
+        const parseStats = await streamRequestRecords<RawHttpRequestEvent>(
+          request,
+          url.pathname,
+          async (sliceRecords) => {
+            recordCount += sliceRecords.length;
+
+            stage = "transform_http";
+            const { basinRows, hotRayContexts } = transformHttpRequestsBatch(sliceRecords, accountIdHint);
+
+            totalStreamed += basinRows.length;
+            totalHotRays += hotRayContexts.length;
+            accumulateHttpMetrics(metricsByKey, basinRows);
+
+            // 1. Write to Basin http_requests_stream in <= 4.2 MB chunks (with transient retry)
+            stage = "basin_http_stream_send";
+            const chunks = chunkByJsonBytes(basinRows);
+            for (const chunk of chunks) {
+              const { retried, firstError } = await retryOnceOnTransient(() =>
+                env.HTTP_STREAM.send(chunk as unknown as Record<string, unknown>[]),
+              );
+              if (retried && firstError) {
+                await recordWorkerError(env.OPS_DB, {
+                  worker: "waf-analyzer-ingest",
+                  stage,
+                  route: url.pathname,
+                  httpStatus: 200,
+                  rayId,
+                  error: firstError,
+                  recovered: true,
+                  metadata: { dataset: "http_requests", chunkRows: chunk.length, totalRecords: recordCount },
+                });
+              }
+            }
+
+            // 2. Upsert deduplicated security-tagged RayIDs into D1
+            stage = "d1_hot_ray_upsert";
+            await upsertHotRayContexts(env.OPS_DB, hotRayContexts);
+
+            stage = "parse_http_body";
+          },
+        );
+
+        if (parseStats.isTestProbe) {
+          return jsonResponse({
+            ok: true,
+            testProbe: true,
+            probeReason: parseStats.probeReason,
+            accepted: 0,
+          });
         }
 
-        stage = "transform_http";
-        const { basinRows, hotRayContexts } = transformHttpRequestsBatch(records, accountIdHint);
-
-        // 1. Write to Basin http_requests_stream in <= 4.2 MB chunks (with transient retry)
-        stage = "basin_http_stream_send";
-        const chunks = chunkByJsonBytes(basinRows);
-        for (const chunk of chunks) {
-          const { retried, firstError } = await retryOnceOnTransient(() =>
-            env.HTTP_STREAM.send(chunk as unknown as Record<string, unknown>[]),
-          );
-          if (retried && firstError) {
-            await recordWorkerError(env.OPS_DB, {
-              worker: "waf-analyzer-ingest",
-              stage,
-              route: url.pathname,
-              httpStatus: 200,
-              rayId,
-              error: firstError,
-              recovered: true,
-              metadata: { dataset: "http_requests", chunkRows: chunk.length, totalRecords: recordCount },
-            });
-          }
-        }
-
-        // 2. Upsert deduplicated security-tagged RayIDs & ingest telemetry into D1
-        stage = "d1_hot_ray_upsert";
-        const metrics = buildHttpMetrics(basinRows, rawBytes, text.length);
-        await Promise.all([
-          upsertHotRayContexts(env.OPS_DB, hotRayContexts),
-          upsertIngestMetrics(env.OPS_DB, metrics),
-        ]);
+        stage = "ingest_metrics_upsert";
+        const metrics = finalizeIngestMetrics(
+          metricsByKey,
+          parseStats.rawBytes,
+          parseStats.uncompressedBytes,
+          0,
+          parseStats.malformedLines,
+        );
+        await upsertIngestMetrics(env.OPS_DB, metrics);
 
         return jsonResponse({
           ok: true,
           dataset: "http_requests",
-          received: records.length,
-          streamed: basinRows.length,
-          hotRayContextsCached: hotRayContexts.length,
+          received: parseStats.receivedRecords,
+          malformedLines: parseStats.malformedLines,
+          streamed: totalStreamed,
+          hotRayContextsCached: totalHotRays,
         });
       }
 
@@ -603,6 +1076,7 @@ export default {
   async scheduled(_controller: ScheduledController, env: IngestEnv): Promise<void> {
     try {
       const nowSec = Math.floor(Date.now() / 1000);
+      const fourteenDaysAgo = new Date(Date.now() - 14 * 86400 * 1000).toISOString().slice(0, 10);
       await env.OPS_DB.batch([
         env.OPS_DB.prepare("DELETE FROM hot_ray_context WHERE expires_at < ?1").bind(nowSec),
         env.OPS_DB.prepare("DELETE FROM hot_canary_ips WHERE expires_at < ?1").bind(nowSec),
@@ -610,6 +1084,7 @@ export default {
           "DELETE FROM judge_evidence WHERE incident_id IN (SELECT incident_id FROM incidents WHERE expires_at < ?1)",
         ).bind(nowSec),
         env.OPS_DB.prepare("DELETE FROM incidents WHERE expires_at < ?1").bind(nowSec),
+        env.OPS_DB.prepare("DELETE FROM population_baseline WHERE window_day < ?1").bind(fourteenDaysAgo),
         env.OPS_DB.prepare("DELETE FROM ingest_metrics_1m WHERE expires_at < ?1").bind(nowSec),
         env.OPS_DB.prepare("DELETE FROM ai_metrics_1m WHERE expires_at < ?1").bind(nowSec),
         env.OPS_DB.prepare("DELETE FROM worker_errors WHERE expires_at < ?1").bind(nowSec),

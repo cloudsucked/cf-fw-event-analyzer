@@ -42,6 +42,8 @@ locals {
     where = {
       or = [
         { key = "SecurityAction", operator = "!eq", value = "" },
+        { key = "SecuritySources", operator = "contains", value = "firewallManaged" },
+        { key = "SecuritySources", operator = "contains", value = "waf" },
         { key = "EdgeResponseStatus", operator = "geq", value = 400 }
       ]
     }

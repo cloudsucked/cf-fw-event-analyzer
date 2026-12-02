@@ -40,12 +40,14 @@
           "type": "string",
           "enum": ["security_first", "dynamic_only", "unfiltered"]
         },
-        "filter_attack_traffic": { "type": "boolean", "default": true },
         "enable_d1_hot_canary_cache": { "type": "boolean" },
         "enable_d1_population_rollup": { "type": "boolean" },
         "workers_ai_model": {
           "type": "string",
           "enum": [
+            "@cf/cloudflare/clef + @cf/thinkingmachines/inkling-2-small",
+            "@cf/cloudflare/clef",
+            "@cf/thinkingmachines/inkling-2-small",
             "@cf/google/gemma-4-26b-a4b-it",
             "@cf/qwen/qwen3-30b-a3b-fp8",
             "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -74,7 +76,7 @@
             "cve_intel": { "type": "boolean" },
             "population_baseline": { "type": "boolean" },
             "workers_ai": { "type": "boolean" },
-            "org_domain": { "type": "boolean" }
+            "customer_domain": { "type": "boolean" }
           }
         },
         "priors_file": { "type": "string", "default": "config/judges/priors.yaml" },

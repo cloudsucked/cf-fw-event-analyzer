@@ -1,9 +1,11 @@
 # Hierarchical Empirical Bayes Rule Priors
-# Base probabilities shrink smoothly toward observed human override counts (N_TP, N_FP).
+# Single-source-of-truth TypeScript mirror: packages/shared/src/judge-config.ts
+# Base probabilities shrink smoothly toward persistent analyst override counts (N_TP, N_FP).
 
 pseudocounts:
   global_rule_m1: 8
   zone_rule_m2: 5
+  path_rule_m3: 3
 
 ruleset_base_priors:
   cloudflare_managed_cve:

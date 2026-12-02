@@ -7,7 +7,12 @@ import {
   shouldInvokeTier1Clef,
   shouldInvokeWorkersAi,
 } from "../src/bayesian";
-import { clusterTriageEvents, deduplicateSameRayEvents, normalizeClusterPath } from "../src/cluster";
+import {
+  clusterTriageEvents,
+  deduplicateSameRayEvents,
+  normalizeClusterPath,
+  upsertClustersAndBaseline,
+} from "../src/cluster";
 import { runClefDecisionJudge, runInklingReasoningJudge, runWorkersAiJudge } from "../src/judges/ai-judge";
 import {
   type IncidentRecord,
@@ -22,7 +27,7 @@ import {
 function baseIncident(overrides: Partial<IncidentRecord> = {}): IncidentRecord {
   return {
     incident_id: "inc_test_1",
-    account_id: "00000000000000000000000000000001",
+    account_id: "11111111111111111111111111111111",
     zone_name: "app.example.com",
     rule_id: "rule-123",
     ruleset_id: "efb7b8c949ac4650a09736fc376e9aee",
@@ -115,7 +120,7 @@ describe("6-Group Deterministic Judges & Workers AI Gating", () => {
         canary_category: "recon",
         max_severity: "critical",
         hit_count: 5,
-        zones_json: '["app.example.com","shop.example.org"]',
+        zones_json: '["app.example.com","staging.example.com"]',
         last_rule_ref: "canary_recon_sensitive_dot_and_vcs_crit",
       },
     ];
@@ -245,7 +250,7 @@ describe("6-Group Deterministic Judges & Workers AI Gating", () => {
     expect(combined.groupLlrs.payload_semantics).toBeCloseTo(-1.2475, 3);
   });
 
-  it("clusters repeated Managed WAF events within the same 15-minute bucket", async () => {
+  it("clusters repeated Managed WAF events within the same 60-minute bucket", async () => {
     const clusters = await clusterTriageEvents([
       {
         account_id: "acct-1",
@@ -412,5 +417,112 @@ describe("6-Group Deterministic Judges & Workers AI Gating", () => {
     ]);
     expect(envClusters).toHaveLength(1);
     expect(envClusters[0].eventCount).toBe(2);
+  });
+
+  it("writes incidents before population_baseline and computes exact COUNT(DISTINCT client_ip)", async () => {
+    const preparedSql: string[] = [];
+    const batchOrder: string[][] = [];
+
+    const mockDb = {
+      prepare: vi.fn((sql: string) => {
+        preparedSql.push(sql);
+        const tag = sql.includes("INSERT INTO incidents")
+          ? "incidents"
+          : sql.includes("INSERT INTO population_baseline")
+            ? "population_baseline"
+            : "query";
+        return {
+          bind: vi.fn(() => ({
+            tag,
+            all: vi.fn(async () => ({ results: [] })),
+          })),
+        };
+      }),
+      batch: vi.fn(async (stmts: Array<{ tag: string }>) => {
+        batchOrder.push(stmts.map((s) => s.tag));
+        return [];
+      }),
+    } as unknown as D1Database;
+
+    const clusters = await clusterTriageEvents([
+      {
+        account_id: "acct-1",
+        zone_name: "app.example.com",
+        ray_id: "r-pop-1",
+        event_ts: "2026-11-27T01:00:00.000Z",
+        action: "block",
+        source: "firewallManaged",
+        rule_id: "rule-sqli",
+        client_ip: "198.51.100.5",
+        path_template: "/api/search",
+      },
+    ]);
+
+    await upsertClustersAndBaseline(mockDb, clusters);
+
+    const popSql = preparedSql.find((s) => s.includes("INSERT INTO population_baseline"))!;
+    expect(popSql).toContain("COUNT(DISTINCT client_ip)");
+    expect(popSql).not.toContain("population_baseline.distinct_ip_count + excluded.distinct_ip_count");
+    // Incident upserts must commit before population_baseline subquery reads them
+    expect(batchOrder).toEqual([["incidents"], ["population_baseline"]]);
+  });
+
+  it("derives OWASP 949110 prior from owasp_breakdown_json PL3/PL4 contributions and shrinks on path overrides", () => {
+    const pl3Breakdown = JSON.stringify({
+      total: 45,
+      threshold: 40,
+      per_level: { pl1: 10, pl2: 10, pl3: 25, pl4: 0, unknown: 0 },
+      cumulative: { pl1: 10, pl2: 20, pl3: 45, pl4: 45 },
+      matched_rules: [],
+    });
+    // Terminal 949110 description never says "PL3", so breakdown must supply pBase=0.15
+    const prior = computeEmpiricalBayesPrior(
+      "4814384a9e5d4991b9815dcfc25d2f1f",
+      "949110: Inbound Anomaly Score Exceeded",
+      { globalTp: 0, globalFp: 0, zoneTp: 0, zoneFp: 0 },
+      pl3Breakdown,
+    );
+    expect(prior.pBase).toBe(0.15);
+    expect(prior.priorL0).toBeLessThan(-1.5);
+
+    // Path-scoped FP overrides shrink a generic CF Managed rule even faster on that specific path
+    const pathShrunk = computeEmpiricalBayesPrior(
+      "efb7b8c949ac4650a09736fc376e9aee",
+      "Generic SQLi",
+      { globalTp: 0, globalFp: 0, zoneTp: 0, zoneFp: 0, pathTp: 0, pathFp: 6 },
+    );
+    expect(pathShrunk.pPrior).toBeLessThan(0.25);
+  });
+
+  it("evaluates sample_query, vector-aligned WAF sub-scores, expanded benign FP patterns, and ASN diversity", () => {
+    const queryAttack = baseIncident({
+      rule_description: "SQL Injection - Generic",
+      waf_attack_score: 65,
+      waf_sqli_score: 9,
+      sample_query: "id=1 UNION SELECT password FROM users",
+    });
+    expect(runAttackScoreJudge(queryAttack, null).llr).toBe(2.4);
+    expect(runPayloadHeuristicJudge(queryAttack).llr).toBeGreaterThanOrEqual(2.5);
+
+    const benignOauth = baseIncident({
+      sample_query: "redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&state=abc123",
+    });
+    expect(runPayloadHeuristicJudge(benignOauth).llr).toBeLessThan(0);
+
+    // 20 IPs all from 1 ASN should NOT trigger strong FP consensus
+    const singleAsn = runPopulationBaselineJudge(
+      { total_events_7d: 40, distinct_ips_7d: 20, distinct_asns_7d: 1, days_seen: 3 },
+      null,
+      0,
+    );
+    expect(singleAsn.llr).toBe(0);
+
+    // 20 clean IPs across 8 ASNs SHOULD trigger strong FP consensus
+    const multiAsn = runPopulationBaselineJudge(
+      { total_events_7d: 40, distinct_ips_7d: 20, distinct_asns_7d: 8, days_seen: 3 },
+      null,
+      0,
+    );
+    expect(multiAsn.llr).toBe(-2.8);
   });
 });

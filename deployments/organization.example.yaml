@@ -11,17 +11,30 @@ central_account:
   base_domain: "secops.example.com"
   ingest_host: "logpush.secops.example.com"
   dashboard_host: "analyzer.secops.example.com"
+  admin_host: "admin.secops.example.com"
+  calculator_host: "calculator.secops.example.com"
   r2_bucket: "waf-analyzer-lakehouse-prod"
   basin_namespace: "waf"
+  d1_database_id: "<D1_DATABASE_ID>"
   d1_database_name: "waf-analyzer-ops-prod"
   triage_queue_name: "waf-triage-queue-prod"
+  triage_dlq_name: "waf-triage-dlq-prod"
+  secrets_store_id: "<SECRETS_STORE_ID>"
+  firewall_stream_id: "<FIREWALL_PIPELINE_STREAM_ID>"
+  http_stream_id: "<HTTP_PIPELINE_STREAM_ID>"
+  verdicts_stream_id: "<VERDICTS_PIPELINE_STREAM_ID>"
+  incident_workflow_name: "waf-incident-judgement-prod"
+  cve_workflow_name: "waf-cve-feed-sync-prod"
+  access_team_domain: "https://<TEAM_NAME>.cloudflareaccess.com"
+  dashboard_access_aud: "<DASHBOARD_ACCESS_AUD>"
+  admin_access_aud: "<ADMIN_ACCESS_AUD>"
+  hpke_public_key: "<HPKE_X25519_PUBLIC_KEY_B64>"
 
 features:
   http_filter_mode: "security_first"
-  filter_attack_traffic: true
   enable_d1_hot_canary_cache: true
   enable_d1_population_rollup: true
-  workers_ai_model: "@cf/google/gemma-4-26b-a4b-it"
+  workers_ai_model: "@cf/cloudflare/clef + @cf/thinkingmachines/inkling-2-small"
   iceberg_retention_days: 30
   basin_roll_interval_seconds: 60
   workflow_retention: "24 hours"

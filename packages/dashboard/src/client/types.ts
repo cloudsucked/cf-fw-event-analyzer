@@ -103,6 +103,81 @@ export interface JudgeEvidenceRow {
   created_at: string;
 }
 
+export interface WafExceptionDraft {
+  scopeType: "owasp_subrule" | "managed_rule";
+  safetyStatus: "safe" | "narrow_recommended" | "review_first";
+  safetyNote: string;
+  targetRulesetId: string | null;
+  targetRulesetName: string;
+  targetRuleIds: string[];
+  matchedLocations: string[];
+  wirefilterExpression: string;
+  dashboardSteps: string[];
+  apiPayloadJson: string;
+  terraformSnippet: string;
+}
+
+export interface FpTuningCandidate {
+  zone_name: string;
+  ruleset_id: string | null;
+  ruleset_name: string | null;
+  rule_id: string;
+  rule_description: string | null;
+  path_template: string;
+  sample_host: string | null;
+  sample_path: string | null;
+  sample_method: string | null;
+  fp_incidents: number;
+  fp_events: number;
+  tp_incidents: number;
+  tp_events: number;
+  review_incidents: number;
+  distinct_ips: number;
+  distinct_asns: number;
+  avg_tp_probability: number | null;
+  has_analyst_fp_override: boolean;
+  matched_locations: string[];
+  owasp_breakdown: OwaspParanoiaBreakdown | null;
+  last_seen_ts: string;
+  fp_ratio: number;
+  exceptionDraft: WafExceptionDraft;
+}
+
+export interface OwaspSimulationCell {
+  paranoiaLevel: 1 | 2 | 3 | 4;
+  threshold: number;
+  fpsEliminated: number;
+  fpsRemaining: number;
+  tpsPreserved: number;
+  tpsMissed: number;
+  fpEliminationPct: number;
+  tpPreservationPct: number;
+}
+
+export interface OwaspSubruleOffender {
+  rule_id: string;
+  description: string | null;
+  paranoia_level: 1 | 2 | 3 | 4 | null;
+  increment: number;
+  fpIncidents: number;
+  fpEvents: number;
+  tpIncidents: number;
+  tpEvents: number;
+  safeToExcept: boolean;
+}
+
+export interface ZoneOwaspAdvisor {
+  zone_name: string;
+  totalOwaspIncidents: number;
+  fpIncidents: number;
+  tpIncidents: number;
+  reviewIncidents: number;
+  recommended: OwaspSimulationCell | null;
+  recommendationSummary: string;
+  matrix: OwaspSimulationCell[];
+  topOffendingSubrules: OwaspSubruleOffender[];
+}
+
 export interface IncidentDetailResponse {
   ok: boolean;
   incident: IncidentSummary & {
@@ -129,6 +204,7 @@ export interface IncidentDetailResponse {
     details_json: string | null;
     created_at: string;
   }>;
+  exceptionDraft?: WafExceptionDraft | null;
 }
 
 export interface CanaryRow {

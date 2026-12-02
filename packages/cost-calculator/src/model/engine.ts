@@ -426,40 +426,8 @@ function calculateCoreLineItems(
     monthlyUsd: queuesCost,
   });
 
-  // 9. Durable Objects (SQLite IncidentCoalescer — 1 DO per zone, batched RPCs)
-  const doRequests = queueMessages;
-  const doGbSeconds =
-    doRequests * 0.012 * CLOUDFLARE_RATES.durableObjects.memoryGbPerObject;
-  const doRowsWritten = v.monthlyWorkflows * 2 + doRequests;
-  const billableDoReqs = Math.max(0, doRequests - CLOUDFLARE_RATES.durableObjects.includedRequests);
-  const billableDoGbSec = Math.max(
-    0,
-    doGbSeconds - CLOUDFLARE_RATES.durableObjects.includedGbSeconds,
-  );
-  const billableDoWrites = Math.max(
-    0,
-    doRowsWritten - CLOUDFLARE_RATES.durableObjects.includedRowsWritten,
-  );
-  const doCost =
-    (billableDoReqs / 1_000_000) * CLOUDFLARE_RATES.durableObjects.usdPerMillionRequests +
-    (billableDoGbSec / 1_000_000) * CLOUDFLARE_RATES.durableObjects.usdPerMillionGbSeconds +
-    (billableDoWrites / 1_000_000) * CLOUDFLARE_RATES.durableObjects.usdPerMillionRowsWritten;
-
-  items.push({
-    id: "durable_objects",
-    service: "Durable Objects (Incident Coalescer)",
-    category: "compute",
-    usageSummary: `${formatCompact(doRequests)} RPCs · ${formatCompact(doGbSeconds)} GB-s`,
-    freeTierNote: "1M reqs + 400k GB-s + 50M writes incl.",
-    billableSummary: joinParts([
-      billableDoReqs > 0 && `${formatCompact(billableDoReqs)} reqs`,
-      billableDoGbSec > 0 && `${formatCompact(billableDoGbSec)} GB-s`,
-      billableDoWrites > 0 && `${formatCompact(billableDoWrites)} writes`,
-    ]),
-    monthlyUsd: doCost,
-  });
-
-  // 10. D1 Operational DB (7d hot window: 1 incident + 6 base judge votes + AI vote + deduped hot caches)
+  // 9. D1 Operational DB (7d hot window: 1 incident + 6 base judge votes + AI vote + deduped hot caches)
+  // Incident coalescing runs directly in the Queue consumer via 60-minute bucketed D1 upserts (no Durable Objects).
   const incidentWrites = v.monthlyWorkflows * (7 + aiRatio);
   const hotRayWrites = input.enableD1PopulationRollup ? v.monthlyWorkflows * 1.5 : 0;
   const hotCanaryWrites = input.enableD1HotCanaryCache ? v.monthlyCanaryEvents * 0.1 : 0;
@@ -489,7 +457,7 @@ function calculateCoreLineItems(
     monthlyUsd: d1Cost,
   });
 
-  // 11. Workers AI (Conditional ambiguous payload judge)
+  // 10. Workers AI (Conditional ambiguous payload judge)
   const model = WORKERS_AI_MODELS[input.workersAiModel];
   const monthlyFreeAiUsd =
     ((CLOUDFLARE_RATES.workersAi.freeNeuronsPerDay * DAYS_PER_MONTH) / 1_000) *
@@ -579,7 +547,7 @@ function buildAlerts(
       severity: v.peakWorkflowsPerSec > PLATFORM_LIMITS.workflowsCreationPerSecPerWorkflow ? "critical" : "warn",
       title: `Peak Workflow Creation Rate (${v.peakWorkflowsPerSec.toFixed(1)}/s vs 100/s limit)`,
       detail:
-        "Tighten IncidentCoalescer deduplication window (e.g., 15–30 min) or partition across 2 Workflow bindings to stay comfortably below the 100/sec per-Workflow limit.",
+        "Adjust the Queue consumer's 60-minute incident clustering window or partition across 2 Workflow bindings to stay comfortably below the 100/sec per-Workflow limit.",
     });
   }
 

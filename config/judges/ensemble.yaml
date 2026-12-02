@@ -1,4 +1,5 @@
 # Bayesian Log-Odds Ensemble Configuration
+# Single-source-of-truth TypeScript mirror: packages/shared/src/judge-config.ts
 # See docs/ARCHITECTURE.md Section 7.3 for full mathematical specification.
 
 evidence_groups:
@@ -10,11 +11,14 @@ evidence_groups:
 
   - id: 2
     name: payload_semantics
-    judges: ["payload_heuristic", "workers_ai"]
+    judges: ["payload_heuristic", "clef_decision", "inkling_reasoning"]
     combination: "interpolate_when_llm_ran"
     llm_interpolation:
       heuristic_weight: 0.35
       llm_weight: 0.65
+      two_tier_heuristic_weight: 0.25
+      two_tier_clef_weight: 0.35
+      two_tier_inkling_weight: 0.40
     llr_cap: [-2.5, 3.2]
     coverage_weight: 0.25
 
@@ -35,7 +39,7 @@ evidence_groups:
       med: 0.5
       low: 0.25
     multi_zone_spread_bonus:
-      min_distinct_zones_1h: 5
+      min_distinct_zones_6h: 5
       llr_bonus: 1.2
     zero_canary_floor: -0.15
 
@@ -44,6 +48,7 @@ evidence_groups:
     judges: ["cve_intel"]
     llr_cap: [0.0, 3.5]
     coverage_weight: 0.10
+    sparse_detector: true
 
   - id: 6
     name: population_consensus
@@ -52,21 +57,27 @@ evidence_groups:
     coverage_weight: 0.15
     fp_regime:
       min_unique_ips: 15
-      min_unique_asns: 4
-      min_median_bot_score: 70
-      min_median_waf_score: 60
-      max_canary_ip_ratio: 0.05
-      max_ip_to_ja4_ratio: 15
+      min_unique_asns: 3
+      min_bot_score: 70
+      min_waf_score: 60
+    moderate_fp_regime:
+      min_unique_ips: 6
+      min_days_seen: 2
+      min_unique_asns: 2
+      min_bot_score: 65
     botnet_regime:
       min_unique_ips: 30
-      max_median_bot_score: 30
-      min_ip_to_ja4_ratio: 20
+      max_bot_score: 30
 
 workers_ai_gate:
-  require_decrypted_payload: true
+  tier1_model: "@cf/cloudflare/clef"
+  tier2_model: "@cf/thinkingmachines/inkling-2-small"
   uncertain_p_min: 0.20
   uncertain_p_max: 0.80
   min_conflict_kappa: 0.45
+  tier2_uncertain_p_min: 0.25
+  tier2_uncertain_p_max: 0.75
+  tier2_min_conflict_kappa: 0.50
 
 # Ordered evaluation precedence (first matching rule wins):
 #   1. If conflict_kappa >= 0.55                        -> NEEDS_REVIEW

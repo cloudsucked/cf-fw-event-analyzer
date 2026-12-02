@@ -1,7 +1,10 @@
 import { bindings, defineConfig, triggers } from "cf/config";
+import { loadDeploymentManifest } from "../../deployments/load-manifest.mjs";
+
+const m = loadDeploymentManifest();
 
 export default defineConfig({
-  accountId: "<YOUR_CLOUDFLARE_ACCOUNT_ID>",
+  accountId: m.accountId,
   worker: {
     name: "waf-analyzer-ingest",
     entrypoint: "./src/index.ts",
@@ -16,33 +19,31 @@ export default defineConfig({
         invocationLogs: true,
       },
     },
-    domains: ["logpush.example.com"],
-    triggers: [
-      triggers.scheduled({ schedule: "*/30 * * * *" }),
-    ],
+    domains: [m.ingestHost],
+    triggers: [triggers.scheduled({ schedule: "*/30 * * * *" })],
     env: {
       FIREWALL_STREAM: bindings.pipeline({
-        streamId: "<YOUR_FIREWALL_STREAM_ID>",
+        streamId: m.firewallStreamId,
       }),
       HTTP_STREAM: bindings.pipeline({
-        streamId: "<YOUR_HTTP_STREAM_ID>",
+        streamId: m.httpStreamId,
       }),
       OPS_DB: bindings.d1({
-        id: "<YOUR_D1_DATABASE_ID>",
-        name: "waf-analyzer-ops",
+        id: m.d1DatabaseId,
+        name: m.d1DatabaseName,
       }),
       TRIAGE_QUEUE: bindings.queue({
-        name: "waf-triage-queue",
+        name: m.triageQueueName,
       }),
       LOGPUSH_INGEST_SECRET: bindings.secretsStoreSecret({
-        storeId: "<YOUR_SECRETS_STORE_ID>",
+        storeId: m.secretsStoreId,
         secretName: "waf_logpush_ingest_secret",
       }),
       HPKE_KEYRING: bindings.secretsStoreSecret({
-        storeId: "<YOUR_SECRETS_STORE_ID>",
+        storeId: m.secretsStoreId,
         secretName: "waf_payload_hpke_keyring",
       }),
-      DEFAULT_ACCOUNT_ID: bindings.text("<YOUR_CLOUDFLARE_ACCOUNT_ID>"),
+      DEFAULT_ACCOUNT_ID: bindings.text(m.accountId),
     },
   },
 });

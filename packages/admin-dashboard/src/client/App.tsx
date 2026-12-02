@@ -1,5 +1,16 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import type { AdminHealthPayload, IngestTimeBucket, TelemetryWindow } from "../worker/telemetry";
+
+type AccountSortKey =
+  | "account"
+  | "zone"
+  | "fw"
+  | "http"
+  | "volume"
+  | "hpke"
+  | "canaries"
+  | "incidents"
+  | "lastSeen";
 
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "—";
@@ -265,6 +276,85 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [workerErrorFilter, setWorkerErrorFilter] = useState<string>("ALL");
   const [expandedErrorId, setExpandedErrorId] = useState<string | null>(null);
+  const [acctFilterAccount, setAcctFilterAccount] = useState<string>("ALL");
+  const [acctFilterHpke, setAcctFilterHpke] = useState<string>("ALL");
+  const [acctFilterSearch, setAcctFilterSearch] = useState<string>("");
+  const [acctSortKey, setAcctSortKey] = useState<AccountSortKey>("fw");
+  const [acctSortDir, setAcctSortDir] = useState<"asc" | "desc">("desc");
+
+  const toggleAcctSort = useCallback((key: AccountSortKey) => {
+    setAcctSortKey((prev) => {
+      if (prev === key) {
+        setAcctSortDir((d) => (d === "asc" ? "desc" : "asc"));
+        return prev;
+      }
+      setAcctSortDir(key === "account" || key === "zone" ? "asc" : "desc");
+      return key;
+    });
+  }, []);
+
+  const acctOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of data?.accounts ?? []) {
+      const label = r.accountName ? `${r.accountName} (${r.accountId.slice(0, 8)}…)` : r.accountId;
+      map.set(r.accountId, label);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  }, [data?.accounts]);
+
+  const filteredSortedAccounts = useMemo(() => {
+    const list = (data?.accounts ?? []).filter((row) => {
+      if (acctFilterAccount !== "ALL" && row.accountId !== acctFilterAccount) return false;
+      if (acctFilterHpke !== "ALL" && row.hpkeHealth !== acctFilterHpke) return false;
+      if (acctFilterSearch.trim()) {
+        const q = acctFilterSearch.trim().toLowerCase();
+        const hay = `${row.accountName ?? ""} ${row.accountId} ${row.zoneName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const dir = acctSortDir === "asc" ? 1 : -1;
+    const hpkeRank = (h: string) => (h === "mismatch" ? 3 : h === "healthy" ? 2 : 1);
+
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      switch (acctSortKey) {
+        case "account":
+          cmp = (a.accountName ?? a.accountId).localeCompare(b.accountName ?? b.accountId);
+          break;
+        case "zone":
+          cmp = a.zoneName.localeCompare(b.zoneName);
+          break;
+        case "fw":
+          cmp = a.firewallRecords - b.firewallRecords;
+          break;
+        case "http":
+          cmp = a.httpRecords - b.httpRecords;
+          break;
+        case "volume":
+          cmp = a.bytesRaw - b.bytesRaw;
+          break;
+        case "hpke":
+          cmp =
+            hpkeRank(a.hpkeHealth) - hpkeRank(b.hpkeHealth) ||
+            a.decryptedFail - b.decryptedFail ||
+            a.decryptedOk - b.decryptedOk;
+          break;
+        case "canaries":
+          cmp = a.canaryHits - b.canaryHits;
+          break;
+        case "incidents":
+          cmp = a.incidentsTotal - b.incidentsTotal || a.incidentsWindow - b.incidentsWindow;
+          break;
+        case "lastSeen":
+          cmp = (a.lastSeenTs ?? "").localeCompare(b.lastSeenTs ?? "");
+          break;
+      }
+      if (cmp !== 0) return cmp * dir;
+      return a.zoneName.localeCompare(b.zoneName);
+    });
+  }, [data?.accounts, acctFilterAccount, acctFilterHpke, acctFilterSearch, acctSortKey, acctSortDir]);
 
   const loadHealth = useCallback(async (win: TelemetryWindow) => {
     try {
@@ -508,6 +598,12 @@ export function App() {
                 {formatNum(data.ingest.totals.firewallRecords)} FW ·{" "}
                 {formatNum(data.ingest.totals.httpRecords)} HTTP ·{" "}
                 {formatBytes(data.ingest.totals.bytesRaw)} gz
+                {data.ingest.totals.malformedLines > 0 ? (
+                  <span style={{ color: "var(--amber)", fontWeight: 700 }}>
+                    {" "}
+                    · {formatNum(data.ingest.totals.malformedLines)} malformed
+                  </span>
+                ) : null}
               </div>
             </div>
 
@@ -581,18 +677,18 @@ export function App() {
             </div>
           </section>
 
-          {/* Account Onboarding Package Card */}
+          {/* Customer Onboarding Package Card */}
           <section className="section-grid">
             <div className="card onboarding-card">
               <div className="card-header">
                 <div>
-                  <h2 className="card-title">Account Onboarding Package (.zip)</h2>
+                  <h2 className="card-title">Customer Onboarding Package (.zip)</h2>
                   <div className="card-subtitle">
                     Standalone shell scripts (+x), Logpush manifests, Canary rulesets, and Terraform
-                    module to connect another Cloudflare account in your organization to this analyzer.
+                    module to connect any external Cloudflare account to this analyzer.
                   </div>
                 </div>
-                <span className="pill pill-info">Zero Control-Plane Credentials Shared</span>
+                <span className="pill pill-info">Zero Platform Credentials Shared</span>
               </div>
 
               <div className="onboarding-grid">
@@ -753,46 +849,185 @@ export function App() {
                 <div>
                   <h2 className="card-title">Onboarded Accounts &amp; Zones Matrix</h2>
                   <div className="card-subtitle">
-                    Unified visibility across control-plane and spoke organization accounts pushing via{" "}
-                    <span className="mono">x-source-account-id</span>
+                    Unified visibility across onboarded accounts pushing via{" "}
+                    <span className="mono">x-source-account-id</span> · Click any column header to
+                    sort, or click an Account pill to rename
                   </div>
                 </div>
-                <span className="pill pill-info">{data.accounts.length} Active Zone(s)</span>
+                <span className="pill pill-info">
+                  {filteredSortedAccounts.length} / {data.accounts.length} Zone(s)
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 12,
+                  alignItems: "center",
+                }}
+              >
+                <select
+                  aria-label="Filter by account"
+                  value={acctFilterAccount}
+                  onChange={(e) => setAcctFilterAccount(e.target.value)}
+                  style={{
+                    background: "var(--surface-2, #0f172a)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="ALL">All Accounts ({acctOptions.length})</option>
+                  {acctOptions.map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by HPKE health"
+                  value={acctFilterHpke}
+                  onChange={(e) => setAcctFilterHpke(e.target.value)}
+                  style={{
+                    background: "var(--surface-2, #0f172a)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="ALL">All HPKE Status</option>
+                  <option value="healthy">HPKE OK</option>
+                  <option value="mismatch">HPKE FAIL</option>
+                  <option value="none">No Payloads</option>
+                </select>
+
+                <input
+                  type="search"
+                  placeholder="Filter account name, ID, or zone..."
+                  value={acctFilterSearch}
+                  onChange={(e) => setAcctFilterSearch(e.target.value)}
+                  style={{
+                    flex: "1 1 220px",
+                    background: "var(--surface-2, #0f172a)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: 12,
+                  }}
+                />
+
+                {(acctFilterAccount !== "ALL" ||
+                  acctFilterHpke !== "ALL" ||
+                  acctFilterSearch.trim() !== "") && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setAcctFilterAccount("ALL");
+                      setAcctFilterHpke("ALL");
+                      setAcctFilterSearch("");
+                    }}
+                  >
+                    Clear Filters
+                  </button>
+                )}
               </div>
 
               <div className="table-wrap">
                 <table>
                   <thead>
                     <tr>
-                      <th>Account</th>
-                      <th>Zone</th>
-                      <th>FW Events ({data.window})</th>
-                      <th>HTTP Events ({data.window})</th>
-                      <th>Volume ({data.window})</th>
-                      <th>HPKE Decryption</th>
-                      <th>Canaries</th>
-                      <th>Incidents (Total)</th>
-                      <th>Last Seen (Local)</th>
+                      {(
+                        [
+                          ["account", "Account"],
+                          ["zone", "Zone"],
+                          ["fw", `FW Events (${data.window})`],
+                          ["http", `HTTP Events (${data.window})`],
+                          ["volume", `Volume (${data.window})`],
+                          ["hpke", "HPKE Decryption"],
+                          ["canaries", "Canaries"],
+                          ["incidents", "Incidents (Total)"],
+                          ["lastSeen", "Last Seen (Local)"],
+                        ] as Array<[AccountSortKey, string]>
+                      ).map(([key, label]) => {
+                        const active = acctSortKey === key;
+                        return (
+                          <th
+                            key={key}
+                            onClick={() => toggleAcctSort(key)}
+                            style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
+                            title={`Sort by ${label}`}
+                          >
+                            {label}{" "}
+                            <span style={{ opacity: active ? 1 : 0.35, fontSize: 10 }}>
+                              {active ? (acctSortDir === "asc" ? "▲" : "▼") : "⇅"}
+                            </span>
+                          </th>
+                        );
+                      })}
                     </tr>
                   </thead>
                   <tbody>
-                    {data.accounts.length === 0 ? (
+                    {filteredSortedAccounts.length === 0 ? (
                       <tr>
                         <td colSpan={9} style={{ color: "var(--muted)" }}>
-                          No zones observed yet.
+                          {data.accounts.length === 0
+                            ? "No zones observed yet."
+                            : "No accounts or zones match the active filters."}
                         </td>
                       </tr>
                     ) : (
-                      data.accounts.map((row) => (
+                      filteredSortedAccounts.map((row) => (
                         <tr key={`${row.accountId}-${row.zoneName}`}>
                           <td>
-                            <div className="mono">{row.accountId.slice(0, 12)}…</div>
-                            <span
+                            <div className="mono" title={row.accountId}>
+                              {row.accountId.slice(0, 12)}…
+                            </div>
+                            <button
+                              type="button"
                               className={`pill ${row.isPlatformAccount ? "pill-neutral" : "pill-info"}`}
-                              style={{ marginTop: 3 }}
+                              style={{ marginTop: 3, cursor: "pointer", border: "none" }}
+                              title="Click to edit friendly Account Name"
+                              onClick={async () => {
+                                const current = row.accountName ?? "";
+                                const next = window.prompt(
+                                  `Set friendly Account Name for ${row.accountId}:`,
+                                  current,
+                                );
+                                if (!next || !next.trim() || next.trim() === current) return;
+                                try {
+                                  const res = await fetch("/api/ops/account-name", {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({
+                                      accountId: row.accountId,
+                                      accountName: next.trim(),
+                                    }),
+                                  });
+                                  const json = (await res.json()) as { ok?: boolean; error?: string };
+                                  if (!res.ok || !json.ok) {
+                                    throw new Error(json.error ?? `HTTP ${res.status}`);
+                                  }
+                                  setToast(`Updated account name to "${next.trim()}"`);
+                                  await loadHealth(windowVal);
+                                } catch (err) {
+                                  setToast(
+                                    `Rename failed: ${err instanceof Error ? err.message : String(err)}`,
+                                  );
+                                }
+                              }}
                             >
-                              {row.isPlatformAccount ? "Control Plane" : "Spoke Account"}
-                            </span>
+                              {row.accountName ??
+                                (row.isPlatformAccount ? "Platform" : "Unnamed Account")}
+                            </button>
                           </td>
                           <td className="mono" style={{ fontWeight: 600 }}>
                             {row.zoneName}
@@ -1316,13 +1551,47 @@ export function App() {
                   </div>
                 ))}
               </div>
-              <div className="chips-row">
+              <div className="chips-row" style={{ marginBottom: 10 }}>
                 {data.ai.decisionSourceBreakdown.map((s) => (
                   <div key={s.source} className="chip">
                     <span style={{ color: "var(--muted)" }}>{s.source}</span>
                     <strong className="mono">{s.count}</strong>
                   </div>
                 ))}
+              </div>
+
+              <div className="kpi-label" style={{ marginBottom: 8 }}>
+                Enrichment Join Rate &amp; Analyst Calibration
+              </div>
+              <div className="chips-row">
+                <div className="chip">
+                  <span style={{ color: "var(--muted)" }}>hot_ray_context Join</span>
+                  <strong className="mono">
+                    {data.ai.enrichment.hitRatePct !== null
+                      ? `${data.ai.enrichment.hitRatePct}% (${data.ai.enrichment.hitCount}/${data.ai.enrichment.hitCount + data.ai.enrichment.missCount})`
+                      : "Pending new runs"}
+                  </strong>
+                </div>
+                <div className="chip">
+                  <span style={{ color: "var(--muted)" }}>Analyst Overrides</span>
+                  <strong className="mono">{data.ai.calibration.totalOverrides}</strong>
+                </div>
+                <div className="chip">
+                  <span style={{ color: "var(--muted)" }}>Auto-TP → FP Flips</span>
+                  <strong className="mono" style={{ color: data.ai.calibration.autoTpToFp > 0 ? "var(--amber)" : undefined }}>
+                    {data.ai.calibration.autoTpToFp}
+                  </strong>
+                </div>
+                <div className="chip">
+                  <span style={{ color: "var(--muted)" }}>Auto-FP → TP Flips</span>
+                  <strong className="mono" style={{ color: data.ai.calibration.autoFpToTp > 0 ? "var(--red)" : undefined }}>
+                    {data.ai.calibration.autoFpToTp}
+                  </strong>
+                </div>
+                <div className="chip">
+                  <span style={{ color: "var(--muted)" }}>Persistent Prior Scopes</span>
+                  <strong className="mono">{data.ai.calibration.persistentRuleScopes}</strong>
+                </div>
               </div>
             </div>
 
@@ -1363,6 +1632,14 @@ export function App() {
                   onClick={() => runOpsAction("/api/ops/prune-d1", "Prune Expired D1")}
                 >
                   {opsBusy === "Prune Expired D1" ? "Pruning..." : "Prune Expired D1 Rows"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={opsBusy !== null}
+                  onClick={() => runOpsAction("/api/ops/dlq-inspect", "Inspect DLQ")}
+                >
+                  {opsBusy === "Inspect DLQ" ? "Inspecting..." : "Inspect DLQ"}
                 </button>
               </div>
 

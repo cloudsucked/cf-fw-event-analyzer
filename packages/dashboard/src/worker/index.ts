@@ -1,7 +1,20 @@
-import { type BasinVerdictRow, type VerdictLabel, recordWorkerError } from "@firewall-analyzer/shared";
+import {
+  type BasinVerdictRow,
+  OWASP_CRS_RULESET_ID,
+  type OwaspParanoiaBreakdown,
+  type VerdictLabel,
+  recordWorkerError,
+  retryOnceOnTransient,
+} from "@firewall-analyzer/shared";
 import { extractAccessJwt, verifyAccessJwt, type VerifiedAccessIdentity } from "./access-auth";
 import { type CollapsibleIncidentRow, collapseIncidentRows } from "./collapse";
 import type { DashboardEnv } from "./env";
+import {
+  type FpTuningCandidate,
+  type OwaspIncidentRow,
+  draftWafException,
+  simulateOwaspZoneSettings,
+} from "./fp-tuning";
 import { validateAndNormalizeBasinSql } from "./sql-guard";
 
 const VALID_OVERRIDE_VERDICTS = new Set<VerdictLabel>([
@@ -36,6 +49,100 @@ async function recordAudit(
     )
     .bind(analystEmail, action, targetId, JSON.stringify(details), new Date().toISOString())
     .run();
+}
+
+/**
+ * Updates non-expiring `rule_override_stats` (global, zone, and path scopes) so analyst
+ * FP/TP feedback permanently feeds the empirical-Bayes prior even after 7d incident pruning.
+ */
+async function recordPersistentOverrideStats(
+  db: D1Database,
+  rows: Array<Record<string, unknown>>,
+  newVerdict: VerdictLabel,
+  nowIso: string,
+): Promise<void> {
+  const isTp = newVerdict === "TRUE_POSITIVE" || newVerdict === "LIKELY_TP";
+  const isFp = newVerdict === "FALSE_POSITIVE" || newVerdict === "LIKELY_FP";
+  if (!isTp && !isFp) return;
+
+  const tpInc = isTp ? 1 : 0;
+  const fpInc = isFp ? 1 : 0;
+  const stmt = db.prepare(`
+    INSERT INTO rule_override_stats (
+      scope_key, scope_type, zone_name, rule_id, path_template, tp_count, fp_count, updated_at
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    ON CONFLICT(scope_key) DO UPDATE SET
+      tp_count = rule_override_stats.tp_count + excluded.tp_count,
+      fp_count = rule_override_stats.fp_count + excluded.fp_count,
+      updated_at = excluded.updated_at
+  `);
+
+  const batch: D1PreparedStatement[] = [];
+  for (const row of rows) {
+    const zone = String(row.zone_name ?? "");
+    const ruleId = String(row.rule_id ?? "");
+    const pathTemplate = String(row.path_template ?? "/");
+    if (!ruleId) continue;
+
+    batch.push(
+      stmt.bind(`global|${ruleId}`, "global", null, ruleId, null, tpInc, fpInc, nowIso),
+      stmt.bind(`zone|${zone}|${ruleId}`, "zone", zone, ruleId, null, tpInc, fpInc, nowIso),
+      stmt.bind(`path|${zone}|${ruleId}|${pathTemplate}`, "path", zone, ruleId, pathTemplate, tpInc, fpInc, nowIso),
+    );
+  }
+
+  try {
+    for (let i = 0; i < batch.length; i += 50) {
+      await db.batch(batch.slice(i, i + 50));
+    }
+  } catch (err) {
+    console.warn("rule_override_stats upsert skipped (non-fatal):", err);
+  }
+}
+
+async function emitVerdictsWithRetry(
+  env: DashboardEnv,
+  verdictRows: BasinVerdictRow[],
+  route: string,
+): Promise<void> {
+  try {
+    const { retried, firstError } = await retryOnceOnTransient(() =>
+      env.VERDICTS_STREAM.send(verdictRows as unknown as Record<string, unknown>[]),
+    );
+    if (retried && firstError) {
+      await recordWorkerError(env.OPS_DB, {
+        worker: "waf-analyzer-dashboard",
+        stage: "basin_verdicts_stream_send",
+        route,
+        httpStatus: 200,
+        error: firstError,
+        recovered: true,
+        metadata: { count: verdictRows.length },
+      });
+    }
+  } catch (err) {
+    console.error("VERDICTS_STREAM.send failed after retry (D1 override already saved):", err);
+    await recordWorkerError(env.OPS_DB, {
+      worker: "waf-analyzer-dashboard",
+      stage: "basin_verdicts_stream_send",
+      route,
+      httpStatus: 200,
+      error: err,
+      recovered: false,
+      metadata: { count: verdictRows.length },
+    });
+  }
+}
+
+function extractCleanMatchedLocations(rawJson: unknown): string[] {
+  if (typeof rawJson !== "string" || !rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string" && !v.startsWith("co_rule:"));
+  } catch {
+    return [];
+  }
 }
 
 export async function handleApiRequest(
@@ -141,21 +248,21 @@ export async function handleApiRequest(
 
     if (verdict && verdict !== "ALL") {
       if (verdict === "PENDING") {
-        where.push("status = 'pending'");
+        where.push("i.status = 'pending'");
       } else {
         params.push(verdict);
-        where.push(`verdict = ?${params.length}`);
+        where.push(`i.verdict = ?${params.length}`);
       }
     }
     if (zone && zone !== "ALL") {
       params.push(zone);
-      where.push(`zone_name = ?${params.length}`);
+      where.push(`i.zone_name = ?${params.length}`);
     }
     if (search) {
       const like = `%${search}%`;
       params.push(like, like, like, like);
       const b = params.length - 3;
-      where.push(`(client_ip LIKE ?${b} OR path_template LIKE ?${b + 1} OR rule_id LIKE ?${b + 2} OR COALESCE(rule_description, '') LIKE ?${b + 3})`);
+      where.push(`(i.client_ip LIKE ?${b} OR i.path_template LIKE ?${b + 1} OR i.rule_id LIKE ?${b + 2} OR COALESCE(i.rule_description, '') LIKE ?${b + 3})`);
     }
 
     params.push(limit);
@@ -173,7 +280,7 @@ export async function handleApiRequest(
               i.analyst_email, i.override_reason, i.first_seen_ts, i.last_seen_ts, i.decided_at
        FROM incidents i
        LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
-       ${whereSql.replace(/\b(status|verdict|zone_name|client_ip|path_template|rule_id|rule_description)\b/g, "i.$1")}
+       ${whereSql}
        ORDER BY i.last_seen_ts DESC
        LIMIT ?${params.length}`,
     )
@@ -263,12 +370,16 @@ export async function handleApiRequest(
       await env.OPS_DB.batch(stmts.slice(i, i + 50));
     }
 
-    await recordAudit(env.OPS_DB, identity.email, "bulk_override_verdict", String(rows[0].incident_id), {
-      count: rows.length,
-      incidentIds: rows.map((r) => String(r.incident_id)),
-      newVerdict,
-      reason,
-    });
+    await Promise.all([
+      recordPersistentOverrideStats(env.OPS_DB, rows, newVerdict, decidedAt),
+      recordAudit(env.OPS_DB, identity.email, "bulk_override_verdict", String(rows[0].incident_id), {
+        count: rows.length,
+        incidentIds: rows.map((r) => String(r.incident_id)),
+        previousVerdicts: rows.map((r) => String(r.verdict ?? "UNKNOWN")),
+        newVerdict,
+        reason,
+      }),
+    ]);
 
     const verdictRows: BasinVerdictRow[] = rows.map((inc) => ({
       event_date: decidedAt.slice(0, 10),
@@ -296,7 +407,7 @@ export async function handleApiRequest(
       }),
     }));
 
-    await env.VERDICTS_STREAM.send(verdictRows as unknown as Record<string, unknown>[]);
+    await emitVerdictsWithRetry(env, verdictRows, path);
 
     return json({
       ok: true,
@@ -328,7 +439,7 @@ export async function handleApiRequest(
       const nowSec = Math.floor(Date.now() / 1000);
       const dedupKey = `${incident.account_id}|${incident.zone_name}|${incident.rule_id}|${incident.client_ip}`;
 
-      const [evidenceRes, rayByRay, rayByDedup, canariesRes, auditRes] = await Promise.all([
+      const [evidenceRes, rayByRay, rayByDedup, canariesRes, auditRes, collisionStats] = await Promise.all([
         env.OPS_DB.prepare(
           `SELECT judge_group, judge_name, llr, confidence, rationale, evidence_json, created_at
            FROM judge_evidence WHERE incident_id = ?1 ORDER BY id ASC`,
@@ -355,7 +466,70 @@ export async function handleApiRequest(
         )
           .bind(incidentId)
           .all(),
+        env.OPS_DB.prepare(
+          `SELECT
+             SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS fp_incidents,
+             SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN event_count ELSE 0 END) AS fp_events,
+             SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp_incidents,
+             SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN event_count ELSE 0 END) AS tp_events,
+             COUNT(DISTINCT client_ip) AS distinct_ips,
+             COUNT(DISTINCT client_asn) AS distinct_asns
+           FROM incidents
+           WHERE zone_name = ?1 AND rule_id = ?2 AND path_template = ?3`,
+        )
+          .bind(incident.zone_name, incident.rule_id, incident.path_template)
+          .first<{
+            fp_incidents: number | null;
+            fp_events: number | null;
+            tp_incidents: number | null;
+            tp_events: number | null;
+            distinct_ips: number | null;
+            distinct_asns: number | null;
+          }>(),
       ]);
+
+      let parsedOwasp: OwaspParanoiaBreakdown | null = null;
+      if (typeof incident.owasp_breakdown_json === "string" && incident.owasp_breakdown_json) {
+        try {
+          parsedOwasp = JSON.parse(incident.owasp_breakdown_json) as OwaspParanoiaBreakdown;
+        } catch {
+          parsedOwasp = null;
+        }
+      }
+
+      const verdictStr = String(incident.verdict ?? "");
+      const showDraft =
+        verdictStr === "FALSE_POSITIVE" ||
+        verdictStr === "LIKELY_FP" ||
+        verdictStr === "NEEDS_REVIEW";
+      const exceptionDraft = showDraft
+        ? draftWafException({
+            zone_name: String(incident.zone_name ?? ""),
+            ruleset_id: incident.ruleset_id ? String(incident.ruleset_id) : null,
+            ruleset_name: incident.ruleset_name ? String(incident.ruleset_name) : null,
+            rule_id: String(incident.rule_id ?? ""),
+            rule_description: incident.rule_description ? String(incident.rule_description) : null,
+            path_template: String(incident.path_template ?? "/"),
+            sample_host: incident.sample_host ? String(incident.sample_host) : null,
+            sample_path: incident.sample_path ? String(incident.sample_path) : null,
+            sample_method: incident.sample_method ? String(incident.sample_method) : null,
+            fp_incidents: Number(collisionStats?.fp_incidents ?? 1),
+            fp_events: Number(collisionStats?.fp_events ?? incident.event_count ?? 1),
+            tp_incidents: Number(collisionStats?.tp_incidents ?? 0),
+            tp_events: Number(collisionStats?.tp_events ?? 0),
+            review_incidents: 0,
+            distinct_ips: Number(collisionStats?.distinct_ips ?? 1),
+            distinct_asns: Number(collisionStats?.distinct_asns ?? 0),
+            avg_tp_probability:
+              typeof incident.tp_probability === "number" ? incident.tp_probability : null,
+            has_analyst_fp_override:
+              incident.decision_source === "analyst_override" &&
+              (verdictStr === "FALSE_POSITIVE" || verdictStr === "LIKELY_FP"),
+            matched_locations: extractCleanMatchedLocations(incident.matched_locations_json),
+            owasp_breakdown: parsedOwasp,
+            last_seen_ts: String(incident.last_seen_ts ?? ""),
+          })
+        : null;
 
       return json({
         ok: true,
@@ -364,6 +538,7 @@ export async function handleApiRequest(
         rayContext: rayByRay ?? rayByDedup ?? null,
         canaries: canariesRes.results ?? [],
         audit: auditRes.results ?? [],
+        exceptionDraft,
       });
     }
 
@@ -411,11 +586,14 @@ export async function handleApiRequest(
         .bind(newVerdict, tpProb, identity.email, reason || "Analyst adjudication", decidedAt, incidentId)
         .run();
 
-      await recordAudit(env.OPS_DB, identity.email, "override_verdict", incidentId, {
-        previousVerdict: inc.verdict ?? null,
-        newVerdict,
-        reason,
-      });
+      await Promise.all([
+        recordPersistentOverrideStats(env.OPS_DB, [inc], newVerdict, decidedAt),
+        recordAudit(env.OPS_DB, identity.email, "override_verdict", incidentId, {
+          previousVerdict: inc.verdict ?? null,
+          newVerdict,
+          reason,
+        }),
+      ]);
 
       const verdictRow: BasinVerdictRow = {
         event_date: decidedAt.slice(0, 10),
@@ -440,7 +618,7 @@ export async function handleApiRequest(
         extra_json: JSON.stringify({ previous_verdict: inc.verdict ?? null }),
       };
 
-      await env.VERDICTS_STREAM.send([verdictRow as unknown as Record<string, unknown>]);
+      await emitVerdictsWithRetry(env, [verdictRow], path);
 
       return json({
         ok: true,
@@ -461,6 +639,129 @@ export async function handleApiRequest(
       });
       return json({ ok: true, ...res });
     }
+  }
+
+  // GET /api/fp-candidates (FP Tuning Workbench grouped by zone + rule_id + path_template)
+  if (method === "GET" && path === "/api/fp-candidates") {
+    const zone = url.searchParams.get("zone")?.trim();
+    const includeReview = url.searchParams.get("includeReview") !== "false";
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (zone && zone !== "ALL") {
+      params.push(zone);
+      where.push(`i.zone_name = ?${params.length}`);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+
+    const havingSql = includeReview
+      ? "HAVING SUM(CASE WHEN i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP', 'NEEDS_REVIEW') THEN 1 ELSE 0 END) > 0"
+      : "HAVING SUM(CASE WHEN i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) > 0";
+
+    const aggRes = await env.OPS_DB.prepare(
+      `SELECT
+         i.zone_name,
+         MAX(COALESCE(i.ruleset_id, c.ruleset_id)) AS ruleset_id,
+         MAX(COALESCE(i.ruleset_name, c.ruleset_name)) AS ruleset_name,
+         i.rule_id,
+         MAX(i.rule_description) AS rule_description,
+         i.path_template,
+         MAX(i.sample_host) AS sample_host,
+         MAX(i.sample_path) AS sample_path,
+         MAX(i.sample_method) AS sample_method,
+         SUM(CASE WHEN i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS fp_incidents,
+         SUM(CASE WHEN i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN i.event_count ELSE 0 END) AS fp_events,
+         SUM(CASE WHEN i.verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp_incidents,
+         SUM(CASE WHEN i.verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN i.event_count ELSE 0 END) AS tp_events,
+         SUM(CASE WHEN i.verdict = 'NEEDS_REVIEW' THEN 1 ELSE 0 END) AS review_incidents,
+         COUNT(DISTINCT i.client_ip) AS distinct_ips,
+         COUNT(DISTINCT i.client_asn) AS distinct_asns,
+         AVG(i.tp_probability) AS avg_tp_probability,
+         MAX(CASE WHEN i.decision_source = 'analyst_override' AND i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS has_analyst_fp_override,
+         MAX(i.matched_locations_json) AS sample_locations_json,
+         MAX(i.owasp_breakdown_json) AS sample_owasp_json,
+         MAX(i.last_seen_ts) AS last_seen_ts
+       FROM incidents i
+       LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
+       ${whereSql}
+       GROUP BY i.zone_name, i.rule_id, i.path_template
+       ${havingSql}
+       ORDER BY fp_incidents DESC, distinct_ips DESC, fp_events DESC, last_seen_ts DESC
+       LIMIT 100`,
+    )
+      .bind(...params)
+      .all<Record<string, unknown>>();
+
+    const candidates: FpTuningCandidate[] = (aggRes.results ?? []).map((row) => {
+      const fpInc = Number(row.fp_incidents ?? 0);
+      const tpInc = Number(row.tp_incidents ?? 0);
+      const revInc = Number(row.review_incidents ?? 0);
+      const total = Math.max(1, fpInc + tpInc + revInc);
+      let owaspBreakdown: OwaspParanoiaBreakdown | null = null;
+      if (typeof row.sample_owasp_json === "string" && row.sample_owasp_json) {
+        try {
+          owaspBreakdown = JSON.parse(row.sample_owasp_json) as OwaspParanoiaBreakdown;
+        } catch {
+          owaspBreakdown = null;
+        }
+      }
+      const base = {
+        zone_name: String(row.zone_name ?? ""),
+        ruleset_id: row.ruleset_id ? String(row.ruleset_id) : null,
+        ruleset_name: row.ruleset_name ? String(row.ruleset_name) : null,
+        rule_id: String(row.rule_id ?? ""),
+        rule_description: row.rule_description ? String(row.rule_description) : null,
+        path_template: String(row.path_template ?? "/"),
+        sample_host: row.sample_host ? String(row.sample_host) : null,
+        sample_path: row.sample_path ? String(row.sample_path) : null,
+        sample_method: row.sample_method ? String(row.sample_method) : null,
+        fp_incidents: fpInc,
+        fp_events: Number(row.fp_events ?? 0),
+        tp_incidents: tpInc,
+        tp_events: Number(row.tp_events ?? 0),
+        review_incidents: revInc,
+        distinct_ips: Number(row.distinct_ips ?? 0),
+        distinct_asns: Number(row.distinct_asns ?? 0),
+        avg_tp_probability:
+          typeof row.avg_tp_probability === "number" ? Number(row.avg_tp_probability.toFixed(4)) : null,
+        has_analyst_fp_override: Number(row.has_analyst_fp_override ?? 0) === 1,
+        matched_locations: extractCleanMatchedLocations(row.sample_locations_json),
+        owasp_breakdown: owaspBreakdown,
+        last_seen_ts: String(row.last_seen_ts ?? ""),
+      };
+      return {
+        ...base,
+        fp_ratio: Number((fpInc / total).toFixed(3)),
+        exceptionDraft: draftWafException(base),
+      };
+    });
+
+    return json({ ok: true, candidates });
+  }
+
+  // GET /api/owasp-advisor (Per-Zone OWASP Paranoia Level & Threshold Simulator)
+  if (method === "GET" && path === "/api/owasp-advisor") {
+    const zone = url.searchParams.get("zone")?.trim();
+    const params: unknown[] = [OWASP_CRS_RULESET_ID];
+    let zoneClause = "";
+    if (zone && zone !== "ALL") {
+      params.push(zone);
+      zoneClause = ` AND i.zone_name = ?${params.length}`;
+    }
+
+    const res = await env.OPS_DB.prepare(
+      `SELECT i.zone_name, i.verdict, i.event_count, i.owasp_breakdown_json
+       FROM incidents i
+       LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
+       WHERE COALESCE(i.ruleset_id, c.ruleset_id) = ?1
+         AND i.owasp_breakdown_json IS NOT NULL${zoneClause}
+       ORDER BY i.last_seen_ts DESC
+       LIMIT 1000`,
+    )
+      .bind(...params)
+      .all<OwaspIncidentRow>();
+
+    const zones = simulateOwaspZoneSettings(res.results ?? []);
+    return json({ ok: true, zones });
   }
 
   // GET /api/canaries

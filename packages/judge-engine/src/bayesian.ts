@@ -1,17 +1,24 @@
-import type { ExposureRisk, VerdictLabel } from "@firewall-analyzer/shared";
+import {
+  CF_MANAGED_RULESET_ID,
+  EMPIRICAL_BAYES_PRIORS_CONFIG,
+  ENSEMBLE_GROUP_CONFIG,
+  type EvidenceGroupName,
+  type ExposureRisk,
+  type GroupConfig,
+  LLM_INTERPOLATION_CONFIG,
+  OWASP_CRS_RULESET_ID,
+  type OwaspParanoiaBreakdown,
+  VERDICT_THRESHOLDS_CONFIG,
+  type VerdictLabel,
+  WORKERS_AI_GATE_CONFIG,
+} from "@firewall-analyzer/shared";
 
 /**
- * Calibrated Bayesian Log-Odds Ensemble matching config/judges/priors.yaml
- * and config/judges/ensemble.yaml verbatim.
+ * Calibrated Bayesian Log-Odds Ensemble driven by @firewall-analyzer/shared judge-config
+ * (mirrored 1:1 in config/judges/priors.yaml and config/judges/ensemble.yaml).
  */
 
-export type EvidenceGroupName =
-  | "attack_score"
-  | "payload_semantics"
-  | "client_authenticity"
-  | "canary_reputation"
-  | "cve_intel"
-  | "population_consensus";
+export type { EvidenceGroupName, GroupConfig };
 
 export type EvidenceValue = string | number | boolean | null | string[];
 
@@ -26,56 +33,18 @@ export interface JudgeSignal {
   evidence?: Record<string, EvidenceValue>;
 }
 
-export interface GroupConfig {
-  cap: [number, number];
-  coverageWeight: number;
-}
-
-export const GROUP_CONFIG: Record<EvidenceGroupName, GroupConfig> = {
-  attack_score: { cap: [-2.0, 2.5], coverageWeight: 0.20 },
-  payload_semantics: { cap: [-2.5, 3.2], coverageWeight: 0.25 },
-  client_authenticity: { cap: [-2.0, 2.0], coverageWeight: 0.15 },
-  canary_reputation: { cap: [-0.2, 3.8], coverageWeight: 0.15 },
-  cve_intel: { cap: [0.0, 3.5], coverageWeight: 0.10 },
-  population_consensus: { cap: [-3.5, 2.2], coverageWeight: 0.15 },
-};
-
-export const LLM_INTERPOLATION = {
-  heuristicWeight: 0.35,
-  llmWeight: 0.65,
-  // Two-tier AI weights when both Tier 1 Clef and Tier 2 Inkling evaluate payload_semantics
-  twoTierHeuristicWeight: 0.25,
-  twoTierClefWeight: 0.35,
-  twoTierInklingWeight: 0.40,
-} as const;
-
-export const WORKERS_AI_GATE = {
-  uncertainPMin: 0.20,
-  uncertainPMax: 0.80,
-  minConflictKappa: 0.45,
-  tier2UncertainPMin: 0.25,
-  tier2UncertainPMax: 0.75,
-  tier2MinConflictKappa: 0.50,
-} as const;
-
-export const VERDICT_THRESHOLDS = {
-  conflictKappaOverride: 0.55,
-  truePositiveMinP: 0.85,
-  truePositiveMinConf: 0.55,
-  likelyTpMinP: 0.65,
-  falsePositiveMaxP: 0.15,
-  falsePositiveMinConf: 0.70,
-  likelyFpMaxP: 0.35,
-} as const;
-
-const CF_MANAGED_RULESET_ID = "efb7b8c949ac4650a09736fc376e9aee";
-const OWASP_CRS_RULESET_ID = "4814384a9e5d4991b9815dcfc25d2f1f";
+export const GROUP_CONFIG = ENSEMBLE_GROUP_CONFIG;
+export const LLM_INTERPOLATION = LLM_INTERPOLATION_CONFIG;
+export const WORKERS_AI_GATE = WORKERS_AI_GATE_CONFIG;
+export const VERDICT_THRESHOLDS = VERDICT_THRESHOLDS_CONFIG;
 
 export interface OverrideHistory {
   globalTp: number;
   globalFp: number;
   zoneTp: number;
   zoneFp: number;
+  pathTp?: number;
+  pathFp?: number;
 }
 
 export function clamp(val: number, min: number, max: number): number {
@@ -97,33 +66,85 @@ export function sigmoid(l: number): number {
   return z / (1 + z);
 }
 
+function resolveOwaspBasePriorFromBreakdown(
+  owaspBreakdownJson: string | null | undefined,
+): number | null {
+  if (!owaspBreakdownJson) return null;
+  try {
+    const parsed = JSON.parse(owaspBreakdownJson) as Partial<OwaspParanoiaBreakdown>;
+    const pl = parsed?.per_level;
+    if (!pl) return null;
+    const threshold = parsed.threshold && parsed.threshold > 0 ? parsed.threshold : 40;
+    const pl1 = pl.pl1 ?? 0;
+    const pl2 = pl.pl2 ?? 0;
+    const pl3 = pl.pl3 ?? 0;
+    const pl4 = pl.pl4 ?? 0;
+    const knownTotal = pl1 + pl2 + pl3 + pl4;
+    if (knownTotal <= 0) return null;
+
+    // If PL1 alone already breached threshold (or only PL1 fired), treat as PL1 prior (0.55)
+    if (pl1 >= threshold || (pl2 === 0 && pl3 === 0 && pl4 === 0)) {
+      return EMPIRICAL_BAYES_PRIORS_CONFIG.baseProbabilities.owaspPl1;
+    }
+    // If PL3/PL4 sub-rules were needed to push the score over threshold (or dominate), use PL3/PL4 prior (0.15)
+    if (pl3 + pl4 > 0 && pl1 + pl2 < threshold) {
+      return EMPIRICAL_BAYES_PRIORS_CONFIG.baseProbabilities.owaspPl3Pl4;
+    }
+    // If PL2 sub-rules were needed to breach threshold, use PL2 prior (0.35)
+    if (pl2 > 0) {
+      return EMPIRICAL_BAYES_PRIORS_CONFIG.baseProbabilities.owaspPl2;
+    }
+    return EMPIRICAL_BAYES_PRIORS_CONFIG.baseProbabilities.owaspPl3Pl4;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Computes Hierarchical Empirical Bayes base probability and prior log-odds L0
- * per config/judges/priors.yaml (m1=8 global shrinkage, m2=5 zone shrinkage).
+ * (m1=8 global rule shrinkage, m2=5 zone+rule shrinkage, m3=3 zone+rule+path shrinkage).
+ * For OWASP Core incidents (including terminal 949110), uses actual PL1-PL4 sub-rule
+ * contributions from `owaspBreakdownJson` when available.
  */
 export function computeEmpiricalBayesPrior(
   rulesetId: string | null | undefined,
   ruleDescription: string | null | undefined,
   overrides: OverrideHistory = { globalTp: 0, globalFp: 0, zoneTp: 0, zoneFp: 0 },
+  owaspBreakdownJson?: string | null,
 ): { pBase: number; pPrior: number; priorL0: number } {
   const desc = (ruleDescription ?? "").toLowerCase();
-  let pBase = 0.50;
+  const bp = EMPIRICAL_BAYES_PRIORS_CONFIG.baseProbabilities;
+  let pBase: number = bp.defaultFallback;
 
   if (rulesetId === CF_MANAGED_RULESET_ID) {
-    pBase = /cve-\d{4}-\d+|emergency|zero-day|rce/i.test(desc) ? 0.85 : 0.70;
+    pBase = /cve-\d{4}-\d+|emergency|zero-day|rce/i.test(desc)
+      ? bp.cfManagedCve
+      : bp.cfManagedGeneric;
   } else if (rulesetId === OWASP_CRS_RULESET_ID) {
-    if (/pl[34]|paranoia.?level.?[34]/i.test(desc)) pBase = 0.15;
-    else if (/pl2|paranoia.?level.?2/i.test(desc)) pBase = 0.35;
-    else pBase = 0.55;
+    const fromBreakdown = resolveOwaspBasePriorFromBreakdown(owaspBreakdownJson);
+    if (fromBreakdown !== null) {
+      pBase = fromBreakdown;
+    } else if (/pl[34]|paranoia.?level.?[34]/i.test(desc)) {
+      pBase = bp.owaspPl3Pl4;
+    } else if (/pl2|paranoia.?level.?2/i.test(desc)) {
+      pBase = bp.owaspPl2;
+    } else {
+      pBase = bp.owaspPl1;
+    }
   } else if (/cve-\d{4}-\d+/i.test(desc)) {
-    pBase = 0.85;
+    pBase = bp.cfManagedCve;
   }
 
-  // Hierarchical Beta-Binomial shrinkage: base -> global rule -> zone+rule
-  const m1 = 8;
-  const m2 = 5;
+  // Hierarchical Beta-Binomial shrinkage: base -> global rule -> zone+rule -> zone+rule+path
+  const { globalRuleM1: m1, zoneRuleM2: m2, pathRuleM3: m3 } =
+    EMPIRICAL_BAYES_PRIORS_CONFIG.pseudocounts;
   const pGlobal = (m1 * pBase + overrides.globalTp) / (m1 + overrides.globalTp + overrides.globalFp);
-  const pPrior = (m2 * pGlobal + overrides.zoneTp) / (m2 + overrides.zoneTp + overrides.zoneFp);
+  const pZone = (m2 * pGlobal + overrides.zoneTp) / (m2 + overrides.zoneTp + overrides.zoneFp);
+  const pathTp = overrides.pathTp ?? 0;
+  const pathFp = overrides.pathFp ?? 0;
+  const pPrior =
+    pathTp + pathFp > 0 ? (m3 * pZone + pathTp) / (m3 + pathTp + pathFp) : pZone;
+
   return {
     pBase,
     pPrior,
@@ -208,13 +229,20 @@ export function combineSignals(
   };
 
   let weightedConfidence = 0;
+  let activeWeightSum = 0;
   let sumSignedLlr = 0;
   let sumAbsLlr = 0;
 
   for (const group of Object.keys(GROUP_CONFIG) as EvidenceGroupName[]) {
     const cfg = GROUP_CONFIG[group];
     const groupSignals = allSignals.filter((s) => s.group === group && s.confidence > 0);
+    if (!cfg.sparseDetector) {
+      activeWeightSum += cfg.coverageWeight;
+    }
     if (groupSignals.length === 0) continue;
+    if (cfg.sparseDetector) {
+      activeWeightSum += cfg.coverageWeight;
+    }
 
     let rawLlr = 0;
     let groupConf = 0;
@@ -269,12 +297,17 @@ export function combineSignals(
 
   const totalLogOdds = priorL0 + sumSignedLlr;
   const tpProbability = Number(sigmoid(totalLogOdds).toFixed(4));
-  const confidence = Number(clamp(weightedConfidence, 0, 1).toFixed(4));
   // Only measure conflict when total evidence magnitude is non-trivial (>= 0.75)
   const conflictKappa =
     sumAbsLlr >= 0.75
       ? Number(clamp(1 - Math.abs(sumSignedLlr) / sumAbsLlr, 0, 1).toFixed(4))
       : 0;
+  // Epistemic confidence C = |2p - 1| * (0.4 + 0.6 * eta) * (1 - 0.5 * kappa)
+  // Sparse TP-only detectors (cve_intel) do not penalize eta when abstaining.
+  const coverageEta = activeWeightSum > 0 ? clamp(weightedConfidence / activeWeightSum, 0, 1) : 0;
+  const rawConfidence =
+    Math.abs(2 * tpProbability - 1) * (0.4 + 0.6 * coverageEta) * (1 - 0.5 * conflictKappa);
+  const confidence = Number(clamp(rawConfidence, 0, 1).toFixed(4));
 
   // Ordered verdict precedence (config/judges/ensemble.yaml lines 71–78)
   const verdict = resolveVerdict(

@@ -23,6 +23,7 @@ export interface IngestTimeBucket {
 
 export interface OnboardedZoneRow {
   accountId: string;
+  accountName: string | null;
   isPlatformAccount: boolean;
   zoneName: string;
   firewallRecords: number;
@@ -161,6 +162,7 @@ export interface AdminHealthPayload {
       batches: number;
       firewallRecords: number;
       httpRecords: number;
+      malformedLines: number;
       bytesRaw: number;
       bytesUncompressed: number;
       decryptedOk: number;
@@ -194,6 +196,18 @@ export interface AdminHealthPayload {
     decisionSourceBreakdown: Array<{ source: string; count: number }>;
     pendingIncidents: number;
     totalIncidents: number;
+    enrichment: {
+      hitCount: number;
+      missCount: number;
+      hitRatePct: number | null;
+    };
+    calibration: {
+      totalOverrides: number;
+      autoTpToFp: number;
+      autoFpToTp: number;
+      confirmed: number;
+      persistentRuleScopes: number;
+    };
   };
   accounts: OnboardedZoneRow[];
   d1: {
@@ -357,12 +371,14 @@ async function collectD1TableCounts(
     "hot_ray_context",
     "hot_canary_ips",
     "population_baseline",
+    "rule_override_stats",
     "cve_intel",
     "managed_rule_catalog",
     "ingest_metrics_1m",
     "ai_metrics_1m",
     "worker_errors",
     "analyst_audit_log",
+    "account_directory",
   ];
   try {
     const results = await db.batch<{ rows: number }>(
@@ -1188,6 +1204,26 @@ async function collectBasinTables(
   );
 }
 
+async function collectAccountNamesFromApi(
+  token: string,
+): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  const res = await fetchJsonWithTimeout<{
+    success?: boolean;
+    result?: Array<{ id?: string; name?: string }>;
+  }>("https://api.cloudflare.com/client/v4/accounts?per_page=50", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.ok && Array.isArray(res.data?.result)) {
+    for (const acc of res.data.result) {
+      if (acc.id && acc.name) {
+        names.set(acc.id, acc.name);
+      }
+    }
+  }
+  return names;
+}
+
 async function collectD1Metadata(
   token: string,
   accountId: string,
@@ -1244,6 +1280,10 @@ export async function collectAdminHealth(
     verdictsRows,
     sourcesRows,
     pendingRes,
+    enrichmentRes,
+    overrideAuditRows,
+    overrideStatsCountRes,
+    accountDirRows,
     tableCountsRows,
     auditRows,
     d1WorkerErrorRows,
@@ -1256,6 +1296,7 @@ export async function collectAdminHealth(
     r2PipesData,
     basinTables,
     d1Meta,
+    apiAccountNames,
   ] = await Promise.all([
     probeService("waf-analyzer-ingest", env.INGEST_WORKER, env.INGEST_URL),
     probeJudgeRpc(env),
@@ -1266,6 +1307,7 @@ export async function collectAdminHealth(
                     SUM(CASE WHEN dataset = 'firewall_events' THEN records ELSE 0 END) AS fw_records,
                     SUM(CASE WHEN dataset = 'http_requests' THEN records ELSE 0 END) AS http_records,
                     SUM(batches) AS batches,
+                    SUM(COALESCE(malformed_lines, 0)) AS malformed_lines,
                     SUM(bytes_raw) AS bytes_raw,
                     SUM(bytes_uncompressed) AS bytes_uncompressed,
                     SUM(decrypted_ok) AS decrypted_ok,
@@ -1281,6 +1323,7 @@ export async function collectAdminHealth(
                     SUM(CASE WHEN dataset = 'firewall_events' THEN records ELSE 0 END) AS fw_records,
                     SUM(CASE WHEN dataset = 'http_requests' THEN records ELSE 0 END) AS http_records,
                     SUM(batches) AS batches,
+                    SUM(COALESCE(malformed_lines, 0)) AS malformed_lines,
                     SUM(bytes_raw) AS bytes_raw,
                     SUM(bytes_uncompressed) AS bytes_uncompressed,
                     SUM(decrypted_ok) AS decrypted_ok,
@@ -1386,6 +1429,41 @@ export async function collectAdminHealth(
       "pending incidents",
       warnings,
     ),
+    safeD1First(
+      env.OPS_DB.prepare(
+        `SELECT
+           SUM(CASE WHEN ray_ctx_hit = 1 THEN 1 ELSE 0 END) AS hit_count,
+           SUM(CASE WHEN ray_ctx_hit = 0 THEN 1 ELSE 0 END) AS miss_count
+         FROM incidents
+         WHERE ray_ctx_hit IS NOT NULL`,
+      ).first<{ hit_count: number | null; miss_count: number | null }>(),
+      "ray_ctx_hit enrichment",
+      warnings,
+    ),
+    safeD1All(
+      env.OPS_DB.prepare(
+        `SELECT action, details_json
+         FROM analyst_audit_log
+         WHERE action IN ('override_verdict', 'bulk_override_verdict')
+         ORDER BY id DESC
+         LIMIT 500`,
+      ).all<{ action: string; details_json: string | null }>(),
+      "override calibration audit",
+      warnings,
+    ),
+    safeD1First(
+      env.OPS_DB.prepare(`SELECT COUNT(*) AS cnt FROM rule_override_stats`).first<{ cnt: number }>(),
+      "rule_override_stats count",
+      warnings,
+    ),
+    safeD1All(
+      env.OPS_DB.prepare(`SELECT account_id, account_name FROM account_directory`).all<{
+        account_id: string;
+        account_name: string;
+      }>(),
+      "account_directory",
+      warnings,
+    ),
     collectD1TableCounts(env.OPS_DB, warnings),
     safeD1All(
       env.OPS_DB.prepare(
@@ -1471,6 +1549,7 @@ export async function collectAdminHealth(
     adminToken
       ? collectD1Metadata(adminToken, env.ACCOUNT_ID, env.D1_DATABASE_ID)
       : Promise.resolve({ sizeBytes: null, warning: "Missing ADMIN_API_TOKEN" }),
+    adminToken ? collectAccountNamesFromApi(adminToken) : Promise.resolve(new Map<string, string>()),
   ]);
 
   if (workersGql.warning) warnings.push(workersGql.warning);
@@ -1487,6 +1566,7 @@ export async function collectAdminHealth(
     batches: 0,
     firewallRecords: 0,
     httpRecords: 0,
+    malformedLines: 0,
     bytesRaw: 0,
     bytesUncompressed: 0,
     decryptedOk: 0,
@@ -1499,6 +1579,7 @@ export async function collectAdminHealth(
   for (const row of ingestSeriesRows) {
     const fw = Number(row.fw_records ?? 0);
     const http = Number(row.http_records ?? 0);
+    const malformed = Number(row.malformed_lines ?? 0);
     const bRaw = Number(row.bytes_raw ?? 0);
     const bUncomp = Number(row.bytes_uncompressed ?? 0);
     const dOk = Number(row.decrypted_ok ?? 0);
@@ -1510,6 +1591,7 @@ export async function collectAdminHealth(
     totals.batches += Number(row.batches ?? 0);
     totals.firewallRecords += fw;
     totals.httpRecords += http;
+    totals.malformedLines += malformed;
     totals.bytesRaw += bRaw;
     totals.bytesUncompressed += bUncomp;
     totals.decryptedOk += dOk;
@@ -1531,6 +1613,14 @@ export async function collectAdminHealth(
     });
   }
 
+  // Build resolved account name map: Cloudflare API names, overridden by explicit D1 account_directory names
+  const accountNameById = new Map<string, string>(apiAccountNames);
+  for (const row of accountDirRows) {
+    if (row.account_id && row.account_name) {
+      accountNameById.set(row.account_id, row.account_name);
+    }
+  }
+
   // Merge onboarded accounts/zones from ingest_metrics_1m + incidents
   const zoneMap = new Map<string, OnboardedZoneRow>();
   for (const row of ingestByZoneRows) {
@@ -1541,6 +1631,7 @@ export async function collectAdminHealth(
     const key = `${accountId}|${zoneName}`;
     zoneMap.set(key, {
       accountId,
+      accountName: accountNameById.get(accountId) ?? null,
       isPlatformAccount: accountId === env.ACCOUNT_ID,
       zoneName,
       firewallRecords: Number(row.fw_records ?? 0),
@@ -1572,6 +1663,7 @@ export async function collectAdminHealth(
     } else {
       zoneMap.set(key, {
         accountId,
+        accountName: accountNameById.get(accountId) ?? null,
         isPlatformAccount: accountId === env.ACCOUNT_ID,
         zoneName,
         firewallRecords: 0,
@@ -1763,6 +1855,60 @@ export async function collectAdminHealth(
     });
   }
 
+  // Compute hot_ray_context join hit rate & analyst override calibration metrics
+  const rayHit = Number(enrichmentRes?.hit_count ?? 0);
+  const rayMiss = Number(enrichmentRes?.miss_count ?? 0);
+  const rayTotal = rayHit + rayMiss;
+  const rayHitRatePct = rayTotal > 0 ? Number(((rayHit / rayTotal) * 100).toFixed(1)) : null;
+
+  if (rayTotal >= 10 && rayHitRatePct !== null && rayHitRatePct < 50) {
+    alerts.push({
+      severity: "warning",
+      title: `Low HTTP Enrichment Join Rate (${rayHitRatePct}%)`,
+      detail: `Only ${rayHit}/${rayTotal} judged incidents matched hot_ray_context. Verify http_requests Logpush includes SecuritySources contains firewallManaged/waf.`,
+    });
+  }
+  if (totals.malformedLines > 0) {
+    alerts.push({
+      severity: "warning",
+      title: `Malformed NDJSON Lines Dropped (${totals.malformedLines} in ${window})`,
+      detail: "One or more Logpush batches contained unparseable JSON lines. Inspect worker_errors / ingest logs.",
+    });
+  }
+
+  let totalOverrides = 0;
+  let autoTpToFp = 0;
+  let autoFpToTp = 0;
+  let confirmedOverrides = 0;
+  const isTpLabel = (v: unknown) => v === "TRUE_POSITIVE" || v === "LIKELY_TP";
+  const isFpLabel = (v: unknown) => v === "FALSE_POSITIVE" || v === "LIKELY_FP";
+  for (const row of overrideAuditRows) {
+    if (!row.details_json) continue;
+    try {
+      const d = JSON.parse(row.details_json) as {
+        previousVerdict?: string;
+        previousVerdicts?: string[];
+        newVerdict?: string;
+      };
+      const newV = d.newVerdict;
+      const prevList = Array.isArray(d.previousVerdicts)
+        ? d.previousVerdicts
+        : d.previousVerdict !== undefined
+          ? [d.previousVerdict]
+          : [];
+      for (const prev of prevList) {
+        totalOverrides += 1;
+        if (isTpLabel(prev) && isFpLabel(newV)) autoTpToFp += 1;
+        else if (isFpLabel(prev) && isTpLabel(newV)) autoFpToTp += 1;
+        else if ((isTpLabel(prev) && isTpLabel(newV)) || (isFpLabel(prev) && isFpLabel(newV))) {
+          confirmedOverrides += 1;
+        }
+      }
+    } catch {
+      // ignore malformed audit json
+    }
+  }
+
   const overallStatus: AdminHealthPayload["overallStatus"] = alerts.some(
     (a) => a.severity === "critical",
   )
@@ -1829,6 +1975,18 @@ export async function collectAdminHealth(
       })),
       pendingIncidents: pendingCount,
       totalIncidents: Number(pendingRes?.total_incidents ?? 0),
+      enrichment: {
+        hitCount: rayHit,
+        missCount: rayMiss,
+        hitRatePct: rayHitRatePct,
+      },
+      calibration: {
+        totalOverrides,
+        autoTpToFp,
+        autoFpToTp,
+        confirmed: confirmedOverrides,
+        persistentRuleScopes: Number(overrideStatsCountRes?.cnt ?? 0),
+      },
     },
     accounts,
     d1: {
@@ -1843,4 +2001,36 @@ export async function collectAdminHealth(
       recentAudit: auditRows,
     },
   };
+}
+
+/**
+ * Sends a compact Slack/Teams/Generic JSON webhook summary when proactive scheduled SLO
+ * evaluation detects critical or warning alerts (configured via ALERT_WEBHOOK_URL).
+ */
+export async function dispatchAlertWebhook(
+  webhookUrl: string,
+  payload: AdminHealthPayload,
+): Promise<{ sent: boolean; status?: number; error?: string }> {
+  const actionable = payload.alerts.filter((a) => a.severity === "critical" || a.severity === "warning");
+  if (actionable.length === 0) return { sent: false };
+
+  const lines = actionable.map((a) => `[${a.severity.toUpperCase()}] ${a.title}: ${a.detail}`);
+  const body = {
+    text: `Cloudflare WAF Analyzer (${payload.overallStatus.toUpperCase()}): ${actionable.length} active alert(s)\n${lines.join("\n")}`,
+    status: payload.overallStatus,
+    generatedAt: payload.generatedAt,
+    alerts: actionable,
+    adminUrl: payload.platform.analystUrl.replace("analyzer.", "admin."),
+  };
+
+  try {
+    const res = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { sent: res.ok, status: res.status, error: res.ok ? undefined : `HTTP ${res.status}` };
+  } catch (err) {
+    return { sent: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }

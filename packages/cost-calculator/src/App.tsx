@@ -11,7 +11,7 @@ import { CostBreakdownTable } from "./components/CostBreakdownTable";
 import { ExportPanel } from "./components/ExportPanel";
 
 export function App() {
-  const [activePresetId, setActivePresetId] = useState<string | null>("500-med");
+  const [activePresetId, setActivePresetId] = useState<string | null>("374-med");
   const [input, setInput] = useState<CalculatorInput>(DEFAULT_INPUT);
 
   const estimate = useMemo(() => calculateCost(input), [input]);
@@ -35,7 +35,7 @@ export function App() {
           <h1>Cost &amp; Scale Calculator</h1>
           <p className="subtitle">
             Verified Nov 2026 pricing across Basin Pipelines, Basin Catalog, Basin SQL, R2,
-            Workflows, Queues, Durable Objects, D1, and Workers AI.
+            Workflows, Queues, D1, and Workers AI.
           </p>
         </div>
         <ExportPanel estimate={estimate} />

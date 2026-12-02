@@ -1,4 +1,4 @@
-import type { ExposureRisk } from "@firewall-analyzer/shared";
+import { POPULATION_REGIME_CONFIG, type ExposureRisk } from "@firewall-analyzer/shared";
 import type { JudgeSignal } from "../bayesian";
 
 export interface IncidentRecord {
@@ -12,14 +12,26 @@ export interface IncidentRecord {
   source: string;
   path_template: string;
   sample_path: string | null;
+  sample_query?: string | null;
   sample_method: string | null;
   sample_host: string | null;
   sample_ray_id: string;
   client_ip: string;
   client_asn: number | null;
+  client_asn_description?: string | null;
   client_country: string | null;
+  client_ip_class?: string | null;
   user_agent: string | null;
   waf_attack_score: number | null;
+  waf_sqli_score?: number | null;
+  waf_xss_score?: number | null;
+  waf_rce_score?: number | null;
+  ai_injection_score?: number | null;
+  leaked_credential_result?: string | null;
+  edge_response_status?: number | null;
+  origin_response_status?: number | null;
+  owasp_score_total?: number | null;
+  owasp_breakdown_json?: string | null;
   matched_data_decrypted: string | null;
   matched_locations_json: string | null;
   event_count: number;
@@ -51,6 +63,7 @@ export interface CanaryIpRecord {
 export interface PopulationBaselineRecord {
   total_events_7d: number;
   distinct_ips_7d: number;
+  distinct_asns_7d?: number;
   days_seen: number;
 }
 
@@ -64,14 +77,41 @@ export interface CveIntelRecord {
   summary: string | null;
 }
 
-/** Group 1: WAF ML Attack Score Judge */
+function validWafScore(v: number | null | undefined): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 && v < 100 ? v : null;
+}
+
+/** Group 1: Vector-Aligned WAF ML Attack Score & AI Injection Score Judge */
 export function runAttackScoreJudge(
   incident: IncidentRecord,
   rayCtx: RayContextRecord | null,
 ): JudgeSignal {
-  const score = incident.waf_attack_score ?? rayCtx?.waf_attack_score ?? null;
-  // Score 0 or null = unscored by Cloudflare WAF ML
-  if (score === null || score <= 0) {
+  const globalScore = validWafScore(incident.waf_attack_score) ?? validWafScore(rayCtx?.waf_attack_score);
+  const desc = (incident.rule_description ?? "").toLowerCase();
+
+  // Select vector-aligned sub-score when rule matches SQLi / XSS / RCE
+  let vectorName: string | null = null;
+  let vectorScore: number | null = null;
+  if (/\bsqli\b|sql injection|942\d{3}/i.test(desc)) {
+    vectorScore = validWafScore(incident.waf_sqli_score);
+    if (vectorScore !== null) vectorName = "sqli";
+  } else if (/\bxss\b|cross-site|941\d{3}/i.test(desc)) {
+    vectorScore = validWafScore(incident.waf_xss_score);
+    if (vectorScore !== null) vectorName = "xss";
+  } else if (/\brce\b|command injection|932\d{3}|933\d{3}/i.test(desc)) {
+    vectorScore = validWafScore(incident.waf_rce_score);
+    if (vectorScore !== null) vectorName = "rce";
+  }
+
+  // Prefer vector-aligned sub-score when present; otherwise use global WAF Attack Score
+  const score = vectorScore ?? globalScore;
+  const aiInj =
+    typeof incident.ai_injection_score === "number" && Number.isFinite(incident.ai_injection_score) && incident.ai_injection_score > 0
+      ? incident.ai_injection_score
+      : null;
+
+  // Score 0, 100, or null = unscored by Cloudflare WAF ML
+  if (score === null && aiInj === null) {
     return {
       group: "attack_score",
       judgeName: "attack_score",
@@ -82,37 +122,50 @@ export function runAttackScoreJudge(
   }
 
   let llr = 0;
-  let rationale = "";
-  if (score <= 10) {
-    llr = 2.4;
-    rationale = `Severe WAF Attack Score (${score}/100: definite attack band).`;
-  } else if (score <= 20) {
-    llr = 1.9;
-    rationale = `Very low WAF Attack Score (${score}/100: attack band).`;
-  } else if (score <= 35) {
-    llr = 1.1;
-    rationale = `Low WAF Attack Score (${score}/100: likely attack band).`;
-  } else if (score <= 50) {
-    llr = 0.4;
-    rationale = `Borderline WAF Attack Score (${score}/100).`;
-  } else if (score <= 75) {
-    llr = -0.6;
-    rationale = `Moderate-clean WAF Attack Score (${score}/100).`;
-  } else if (score <= 90) {
-    llr = -1.3;
-    rationale = `Clean WAF Attack Score (${score}/100: likely clean band).`;
-  } else {
-    llr = -1.9;
-    rationale = `Very clean WAF Attack Score (${score}/100).`;
+  const parts: string[] = [];
+  if (score !== null) {
+    const label = vectorName ? `WAF ${vectorName.toUpperCase()} Score` : "WAF Attack Score";
+    if (score <= 10) {
+      llr = 2.4;
+      parts.push(`Severe ${label} (${score}/100: definite attack band)`);
+    } else if (score <= 20) {
+      llr = 1.9;
+      parts.push(`Very low ${label} (${score}/100: attack band)`);
+    } else if (score <= 35) {
+      llr = 1.1;
+      parts.push(`Low ${label} (${score}/100: likely attack band)`);
+    } else if (score <= 50) {
+      llr = 0.4;
+      parts.push(`Borderline ${label} (${score}/100)`);
+    } else if (score <= 75) {
+      llr = -0.6;
+      parts.push(`Moderate-clean ${label} (${score}/100)`);
+    } else if (score <= 90) {
+      llr = -1.3;
+      parts.push(`Clean ${label} (${score}/100: likely clean band)`);
+    } else {
+      llr = -1.9;
+      parts.push(`Very clean ${label} (${score}/100)`);
+    }
+  }
+
+  if (aiInj !== null && aiInj >= 80) {
+    llr = Math.min(2.5, llr + 1.6);
+    parts.push(`High AI prompt-injection score (${aiInj}/100)`);
   }
 
   return {
     group: "attack_score",
     judgeName: "attack_score",
-    llr,
-    confidence: 0.9,
-    rationale,
-    evidence: { waf_attack_score: score },
+    llr: Number(llr.toFixed(3)),
+    confidence: score !== null ? 0.9 : 0.75,
+    rationale: `${parts.join("; ")}.`,
+    evidence: {
+      waf_attack_score: globalScore,
+      vector: vectorName,
+      vector_score: vectorScore,
+      ai_injection_score: aiInj,
+    },
   };
 }
 
@@ -135,12 +188,18 @@ const BENIGN_FP_PATTERNS: Array<{ name: string; re: RegExp; weight: number }> = 
   { name: "jwt_bearer_token", re: /^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/, weight: -1.4 },
   { name: "uuid_only", re: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, weight: -1.3 },
   { name: "natural_prose_apostrophe", re: /\b(don't|can't|won't|o'brien|o'connor|select\s+a\s+(plan|date|option|country|state))\b/i, weight: -1.1 },
+  { name: "oauth_return_url", re: /\b(redirect_uri|return_url|callback|next|continue)=https?(%3A%2F%2F|:\/\/)[a-z0-9.-]+/i, weight: -1.1 },
+  { name: "graphql_operation", re: /\b(query|mutation)\s+[A-Za-z_]\w*\s*(\([^)]*\))?\s*\{[\s\S]{5,}\}/, weight: -1.1 },
+  { name: "analytics_or_cf_cookie", re: /\b(_ga|_gid|_fbp|__cf_bm|cf_clearance|_gcl_au)=[A-Za-z0-9._-]{8,}/, weight: -1.2 },
+  { name: "saml_or_oauth_blob", re: /\b(SAMLResponse|SAMLRequest|id_token|code_challenge|state)=[A-Za-z0-9+/=_%-]{32,}/, weight: -1.2 },
+  { name: "benign_rich_text_html", re: /<(p|strong|em|ul|ol|li|br|h[1-6]|blockquote)\b[^>]*>[^<]{3,}/i, weight: -0.9 },
 ];
 
-/** Group 2 (Deterministic): Payload & URI Heuristic Judge */
+/** Group 2 (Deterministic): Payload, Path & Query Heuristic Judge */
 export function runPayloadHeuristicJudge(incident: IncidentRecord): JudgeSignal {
   const payload = incident.matched_data_decrypted ?? "";
-  const inspectText = [payload, incident.sample_path ?? ""].filter(Boolean).join("\n");
+  const query = incident.sample_query ?? "";
+  const inspectText = [payload, incident.sample_path ?? "", query].filter(Boolean).join("\n");
 
   if (!inspectText.trim()) {
     return {
@@ -361,7 +420,7 @@ export function runCveIntelJudge(
   cveRows: CveIntelRecord[],
 ): { signal: JudgeSignal; exposureRisk: ExposureRisk } {
   const desc = (incident.rule_description ?? "").toUpperCase();
-  const pathLower = (incident.sample_path ?? "").toLowerCase();
+  const pathLower = `${incident.sample_path ?? ""} ${incident.sample_query ?? ""}`.toLowerCase();
   const payloadLower = (incident.matched_data_decrypted ?? "").toLowerCase();
 
   const matchedCves: CveIntelRecord[] = [];
@@ -412,8 +471,8 @@ export function runCveIntelJudge(
   const maxEpss = Math.max(...matchedCves.map((c) => c.epss_score ?? 0));
   const llr = Math.min(3.5, (hasKev ? 2.4 : 1.2) + maxEpss * 1.1);
 
-  const originStatus = rayCtx?.origin_response_status ?? null;
-  const edgeStatus = rayCtx?.edge_response_status ?? null;
+  const originStatus = rayCtx?.origin_response_status ?? incident.origin_response_status ?? null;
+  const edgeStatus = rayCtx?.edge_response_status ?? incident.edge_response_status ?? null;
   const wasBlocked = incident.action.toLowerCase().includes("block") || edgeStatus === 403;
 
   let exposureRisk: ExposureRisk = "low";
@@ -444,11 +503,12 @@ export function runCveIntelJudge(
   };
 }
 
-/** Group 6: Population Consensus & Baseline Judge (D1 7-day rolling rollup) */
+/** Group 6: Population Consensus & Baseline Judge (D1 7-day rolling rollup with ASN diversity) */
 export function runPopulationBaselineJudge(
   baseline: PopulationBaselineRecord | null,
   rayCtx: RayContextRecord | null,
   canaryCount: number,
+  incident?: Pick<IncidentRecord, "waf_attack_score" | "origin_response_status" | "action"> | null,
 ): JudgeSignal {
   if (!baseline || baseline.total_events_7d < 3) {
     return {
@@ -457,44 +517,68 @@ export function runPopulationBaselineJudge(
       llr: 0.25,
       confidence: 0.35,
       rationale: "Isolated rule+path trigger (insufficient 7-day population history for FP consensus).",
-      evidence: { total_events_7d: baseline?.total_events_7d ?? 0, distinct_ips_7d: baseline?.distinct_ips_7d ?? 0 },
+      evidence: {
+        total_events_7d: baseline?.total_events_7d ?? 0,
+        distinct_ips_7d: baseline?.distinct_ips_7d ?? 0,
+        distinct_asns_7d: baseline?.distinct_asns_7d ?? null,
+      },
     };
   }
 
   const botScore = rayCtx?.bot_score ?? null;
-  const wafScore = rayCtx?.waf_attack_score ?? null;
+  const wafScore = rayCtx?.waf_attack_score ?? incident?.waf_attack_score ?? null;
+  const distinctAsns = baseline.distinct_asns_7d;
+  const cfg = POPULATION_REGIME_CONFIG;
 
-  // FP consensus regime: >= 15 distinct IPs hitting the same rule+path with clean bot/WAF signals and no canaries
+  // Reject FP consensus if all traffic comes from a single ASN with low/absent bot score (datacenter/proxy cluster)
+  const asnDiverseForStrongFp =
+    distinctAsns === undefined || distinctAsns >= cfg.fpConsensus.minUniqueAsns;
+  const asnDiverseForModerateFp =
+    distinctAsns === undefined || distinctAsns >= cfg.moderateFp.minUniqueAsns;
+
+  // FP consensus regime: >= 15 distinct IPs across diverse ASNs with clean bot/WAF signals and no canaries
   if (
-    baseline.distinct_ips_7d >= 15 &&
+    baseline.distinct_ips_7d >= cfg.fpConsensus.minUniqueIps &&
+    asnDiverseForStrongFp &&
     canaryCount === 0 &&
-    (botScore === null || botScore >= 70) &&
-    (wafScore === null || wafScore === 0 || wafScore >= 60)
+    (botScore === null || botScore >= cfg.fpConsensus.minBotScore) &&
+    (wafScore === null || wafScore === 0 || wafScore >= cfg.fpConsensus.minWafScore)
   ) {
+    const asnNote = distinctAsns !== undefined ? ` across ${distinctAsns} ASN(s)` : "";
     return {
       group: "population_consensus",
       judgeName: "population_consensus",
       llr: -2.8,
       confidence: 0.9,
-      rationale: `Strong FP population consensus: ${baseline.distinct_ips_7d} distinct clean IPs triggered this rule+path over ${baseline.days_seen}d.`,
+      rationale: `Strong FP population consensus: ${baseline.distinct_ips_7d} distinct clean IPs${asnNote} triggered this rule+path over ${baseline.days_seen}d.`,
       evidence: { ...baseline, regime: "fp_consensus" },
     };
   }
 
-  // Moderate FP signal: >= 6 distinct clean IPs across >= 2 days
-  if (baseline.distinct_ips_7d >= 6 && baseline.days_seen >= 2 && canaryCount === 0 && (botScore === null || botScore >= 65)) {
+  // Moderate FP signal: >= 6 distinct clean IPs across >= 2 days (and >= 2 ASNs when available)
+  if (
+    baseline.distinct_ips_7d >= cfg.moderateFp.minUniqueIps &&
+    baseline.days_seen >= cfg.moderateFp.minDaysSeen &&
+    asnDiverseForModerateFp &&
+    canaryCount === 0 &&
+    (botScore === null || botScore >= cfg.moderateFp.minBotScore)
+  ) {
+    const asnNote = distinctAsns !== undefined ? ` across ${distinctAsns} ASN(s)` : "";
     return {
       group: "population_consensus",
       judgeName: "population_consensus",
       llr: -1.4,
       confidence: 0.75,
-      rationale: `Moderate FP population pattern: ${baseline.distinct_ips_7d} distinct IPs over ${baseline.days_seen}d with clean signals.`,
+      rationale: `Moderate FP population pattern: ${baseline.distinct_ips_7d} distinct IPs${asnNote} over ${baseline.days_seen}d with clean signals.`,
       evidence: { ...baseline, regime: "moderate_fp" },
     };
   }
 
   // Botnet / distributed attack surge: >= 30 distinct IPs with low bot score or canary hits
-  if (baseline.distinct_ips_7d >= 30 && ((botScore !== null && botScore > 0 && botScore <= 30) || canaryCount > 0)) {
+  if (
+    baseline.distinct_ips_7d >= cfg.botnetSurge.minUniqueIps &&
+    ((botScore !== null && botScore > 0 && botScore <= cfg.botnetSurge.maxBotScore) || canaryCount > 0)
+  ) {
     return {
       group: "population_consensus",
       judgeName: "population_consensus",
@@ -510,7 +594,7 @@ export function runPopulationBaselineJudge(
     judgeName: "population_consensus",
     llr: 0,
     confidence: 0.45,
-    rationale: `Baseline shows ${baseline.total_events_7d} events across ${baseline.distinct_ips_7d} IP(s) in 7d (neutral).`,
+    rationale: `Baseline shows ${baseline.total_events_7d} events across ${baseline.distinct_ips_7d} IP(s)${distinctAsns !== undefined ? ` / ${distinctAsns} ASN(s)` : ""} in 7d (neutral).`,
     evidence: { ...baseline, regime: "neutral" },
   };
 }

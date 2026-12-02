@@ -1,5 +1,5 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import type { BasinVerdictRow } from "@firewall-analyzer/shared";
+import { type BasinVerdictRow, recordWorkerError } from "@firewall-analyzer/shared";
 import {
   type EnsembleResult,
   type JudgeSignal,
@@ -100,13 +100,22 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
   async run(event: WorkflowEvent<IncidentWorkflowParams>, step: WorkflowStep): Promise<EnsembleResult | null> {
     const { incidentId, forceAi = false } = event.payload;
 
-    // Step 1: Load incident + hot D1 enrichment caches (zero Basin SQL scans)
+    // Step 0: Wait briefly on fresh incidents so async http_requests Logpush (30s interval)
+    // lands in D1 `hot_ray_context` before judging. Consumes 0 Workflow concurrency slots.
+    if (!forceAi) {
+      await step.sleep("wait-for-http-enrichment", "45 seconds");
+    }
+
+    // Step 1: Load incident (including all Migration 0005 + OWASP columns) + hot D1 enrichment caches
     const context = await step.do("load-d1-context", async (): Promise<LoadedIncidentContext | null> => {
       const incident = await this.env.OPS_DB.prepare(
         `SELECT incident_id, account_id, zone_name, rule_id, ruleset_id, rule_description,
-                action, source, path_template, sample_path, sample_method, sample_host,
-                sample_ray_id, client_ip, client_asn, client_country, user_agent,
-                waf_attack_score, matched_data_decrypted, matched_locations_json, event_count
+                action, source, path_template, sample_path, sample_query, sample_method, sample_host,
+                sample_ray_id, client_ip, client_asn, client_asn_description, client_country,
+                client_ip_class, user_agent, waf_attack_score, waf_sqli_score, waf_xss_score,
+                waf_rce_score, ai_injection_score, leaked_credential_result,
+                edge_response_status, origin_response_status, owasp_score_total, owasp_breakdown_json,
+                matched_data_decrypted, matched_locations_json, event_count
          FROM incidents WHERE incident_id = ?1`,
       )
         .bind(incidentId)
@@ -115,10 +124,13 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
       if (!incident) return null;
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const sevenDaysAgo = new Date(Date.now() - 7 * 86400 * 1000).toISOString().slice(0, 10);
+      const sevenDaysAgoIso = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
       const dedupKey = `${incident.account_id}|${incident.zone_name}|${incident.rule_id}|${incident.client_ip}`;
+      const globalScopeKey = `global|${incident.rule_id}`;
+      const zoneScopeKey = `zone|${incident.zone_name}|${incident.rule_id}`;
+      const pathScopeKey = `path|${incident.zone_name}|${incident.rule_id}|${incident.path_template}`;
 
-      const [rayByRayId, rayByDedup, canaryRes, baselineRow, cveRes, globalOverrides, zoneOverrides] =
+      const [rayByRayId, rayByDedup, canaryRes, baselineRow, cveRes, persistentOverridesRes, fallbackGlobal, fallbackZone] =
         await Promise.all([
           this.env.OPS_DB.prepare(
             `SELECT bot_score, bot_score_src, bot_detection_ids_json, bot_detection_tags_json,
@@ -142,19 +154,34 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
           )
             .bind(incident.client_ip, nowSec)
             .all<CanaryIpRecord>(),
+          // Compute exact 7-day distinct IP & distinct ASN counts directly over D1 `incidents` (7d TTL)
           this.env.OPS_DB.prepare(
             `SELECT COALESCE(SUM(event_count), 0) AS total_events_7d,
-                    COALESCE(SUM(distinct_ip_count), 0) AS distinct_ips_7d,
-                    COUNT(*) AS days_seen
-             FROM population_baseline
-             WHERE zone_name = ?1 AND rule_id = ?2 AND path_template = ?3 AND window_day >= ?4`,
+                    COUNT(DISTINCT client_ip) AS distinct_ips_7d,
+                    COUNT(DISTINCT client_asn) AS distinct_asns_7d,
+                    COUNT(DISTINCT substr(first_seen_ts, 1, 10)) AS days_seen
+             FROM incidents
+             WHERE zone_name = ?1
+               AND rule_id = ?2
+               AND path_template = ?3
+               AND first_seen_ts >= ?4`,
           )
-            .bind(incident.zone_name, incident.rule_id, incident.path_template, sevenDaysAgo)
+            .bind(incident.zone_name, incident.rule_id, incident.path_template, sevenDaysAgoIso)
             .first<PopulationBaselineRecord>(),
           this.env.OPS_DB.prepare(
             `SELECT cve_id, kev_flag, epss_score, cvss_score, waf_rule_ids_json, affected_paths_json, summary
-             FROM cve_intel LIMIT 200`,
+             FROM cve_intel
+             ORDER BY kev_flag DESC, COALESCE(epss_score, 0) DESC
+             LIMIT 250`,
           ).all<CveIntelRecord>(),
+          this.env.OPS_DB.prepare(
+            `SELECT scope_key, tp_count, fp_count
+             FROM rule_override_stats
+             WHERE scope_key IN (?1, ?2, ?3)`,
+          )
+            .bind(globalScopeKey, zoneScopeKey, pathScopeKey)
+            .all<{ scope_key: string; tp_count: number; fp_count: number }>()
+            .catch(() => ({ results: [] as Array<{ scope_key: string; tp_count: number; fp_count: number }> })),
           this.env.OPS_DB.prepare(
             `SELECT
                SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp,
@@ -175,6 +202,14 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
             .first<{ tp: number | null; fp: number | null }>(),
         ]);
 
+      const statsByKey = new Map<string, { tp_count: number; fp_count: number }>();
+      for (const row of persistentOverridesRes.results ?? []) {
+        statsByKey.set(row.scope_key, row);
+      }
+      const gStat = statsByKey.get(globalScopeKey);
+      const zStat = statsByKey.get(zoneScopeKey);
+      const pStat = statsByKey.get(pathScopeKey);
+
       return {
         incident,
         rayCtx: rayByRayId ?? rayByDedup ?? null,
@@ -182,10 +217,12 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
         baseline: baselineRow ?? null,
         cveRows: cveRes.results ?? [],
         overrides: {
-          globalTp: globalOverrides?.tp ?? 0,
-          globalFp: globalOverrides?.fp ?? 0,
-          zoneTp: zoneOverrides?.tp ?? 0,
-          zoneFp: zoneOverrides?.fp ?? 0,
+          globalTp: Math.max(gStat?.tp_count ?? 0, fallbackGlobal?.tp ?? 0),
+          globalFp: Math.max(gStat?.fp_count ?? 0, fallbackGlobal?.fp ?? 0),
+          zoneTp: Math.max(zStat?.tp_count ?? 0, fallbackZone?.tp ?? 0),
+          zoneFp: Math.max(zStat?.fp_count ?? 0, fallbackZone?.fp ?? 0),
+          pathTp: pStat?.tp_count ?? 0,
+          pathFp: pStat?.fp_count ?? 0,
         },
       };
     });
@@ -198,6 +235,7 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
         context.incident.ruleset_id,
         context.incident.rule_description,
         context.overrides,
+        context.incident.owasp_breakdown_json,
       );
 
       const s1 = runAttackScoreJudge(context.incident, context.rayCtx);
@@ -213,6 +251,7 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
         context.baseline,
         context.rayCtx,
         context.canaries.length,
+        context.incident,
       );
 
       return combineSignals(priorL0, [s1, s2, s3, s4, s5, s6], exposureRisk);
@@ -246,6 +285,16 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
             context.canaries,
           );
           await recordAiMetric(this.env.OPS_DB, "tier1_clef", tier1Model, Date.now() - startedAt, sig);
+          if (!sig) {
+            await recordWorkerError(this.env.OPS_DB, {
+              worker: "waf-analyzer-judge",
+              stage: "tier1_clef_decision",
+              route: `workflow:${event.instanceId}`,
+              error: new Error(`Tier-1 Clef (${tier1Model}) returned null signal`),
+              recovered: true,
+              metadata: { incidentId, model: tier1Model },
+            });
+          }
           return sig;
         },
       )) as JudgeSignal | null;
@@ -284,6 +333,16 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
               Date.now() - startedAt,
               sig,
             );
+            if (!sig) {
+              await recordWorkerError(this.env.OPS_DB, {
+                worker: "waf-analyzer-judge",
+                stage: "tier2_inkling_reasoning",
+                route: `workflow:${event.instanceId}`,
+                error: new Error(`Tier-2 Inkling (${tier2Model}) returned null signal`),
+                recovered: true,
+                metadata: { incidentId, model: tier2Model },
+              });
+            }
             return sig;
           },
         )) as JudgeSignal | null;
@@ -302,11 +361,13 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
 
     const decidedAt = new Date().toISOString();
 
-    // Step 4: Persist final verdict + per-judge evidence rows to D1
+    // Step 4: Persist final verdict + ray_ctx_hit + per-judge evidence rows to D1
     await step.do("persist-d1-verdict", async () => {
       const clearEvidence = this.env.OPS_DB.prepare(
         "DELETE FROM judge_evidence WHERE incident_id = ?1",
       ).bind(incidentId);
+
+      const rayCtxHit = context.rayCtx ? 1 : 0;
 
       const updateIncident = this.env.OPS_DB.prepare(`
         UPDATE incidents SET
@@ -319,8 +380,9 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
           prior_l0 = ?6,
           exposure_risk = ?7,
           workflow_instance_id = ?8,
-          decided_at = ?9
-        WHERE incident_id = ?10 AND COALESCE(decision_source, '') != 'analyst_override'
+          decided_at = ?9,
+          ray_ctx_hit = ?10
+        WHERE incident_id = ?11 AND COALESCE(decision_source, '') != 'analyst_override'
       `).bind(
         finalResult.verdict,
         finalResult.decisionSource,
@@ -331,6 +393,7 @@ export class IncidentJudgementWorkflow extends WorkflowEntrypoint<JudgeEnv, Inci
         finalResult.exposureRisk,
         event.instanceId,
         decidedAt,
+        rayCtxHit,
         incidentId,
       );
 

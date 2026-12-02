@@ -8,11 +8,11 @@ Built for an organization with multiple Cloudflare accounts and zones to central
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete blueprint, including:
 
-- **Zero-Sprawl Ingestion:** 2 account-scoped Logpush jobs per source account (`firewall_events` + `security_first`-filtered `http_requests`) targeting a central Workers ingestion gateway with mTLS/HMAC auth and per-batch D1 deduplication.
+- **Zero-Sprawl Ingestion:** 2 account-scoped Logpush jobs per source account (`firewall_events` + `security_first`-filtered `http_requests`, including `log`-mode Managed WAF hits via `SecuritySources`) targeting a central streaming Workers ingestion gateway (`logpush.<domain>`) with Secrets Store Bearer auth, byte-bounded Queue batching, and per-slice D1 hot-cache deduplication.
 - **HPKE Payload Decryption:** Shared X25519 keyring (`@hpke/core` + `@hpke/dhkem-x25519` + `@hpke/chacha20poly1305`) decrypting WAF Matched Payload Logging inside the Ingestion Worker prior to Basin ingestion.
-- **Basin Lakehouse (R2 + Iceberg + Pipelines):** Three immutable Iceberg tables (`waf.firewall_events`, `waf.http_requests`, `waf.verdicts`) with a 2-pipeline fan-out and 1-hour D1 hot caches (`hot_ray_context`, `hot_canary_ips`) to eliminate per-incident Basin SQL scan costs.
-- **Account-Level Canary Rulesets:** 16 custom Wirefilter canary rules + 6 rate-limiting canary rules deployed in `log` mode to establish behavioral attacker signals before WAF events are judged.
-- **Calibrated Bayesian Ensemble & Two-Tier AI:** 6 evidence groups (WAF Attack Score, Payload Semantics, Client Authenticity / Bot / JA4, Canary Reputation, CVE/KEV Intel, and Population Consensus) plus a two-tier Workers AI judge (`@cf/cloudflare/clef` calibrated decision scoring → conditional `@cf/thinkingmachines/inkling-2-small` escalation), orchestrated via Cloudflare Workflows and Workers RPC alongside a scheduled `CVEFeedSyncWorkflow`.
+- **Basin Lakehouse (R2 + Iceberg + Pipelines):** Four immutable Iceberg tables (`waf.firewall_events`, `waf.canary_events`, `waf.http_requests`, `waf.verdicts`) across 3 streams / 3 pipelines (with `firewall_fanout.sql` fanning out to 2 sinks) and D1 hot caches (`hot_ray_context`, `hot_canary_ips`) to eliminate per-incident Basin SQL scan costs.
+- **Account-Level Canary Rulesets:** 13 custom Wirefilter canary rules + 6 rate-limiting canary rules deployed in passive `log` mode to establish behavioral attacker signals before WAF events are judged.
+- **Calibrated Bayesian Ensemble, Two-Tier AI & FP Tuning Workbench:** 6 evidence groups (Vector-aligned WAF Attack Score, Payload Semantics, Client Authenticity / Bot / JA4, Canary Reputation, CVE/KEV Intel, and exact 7-day distinct-IP/ASN Population Consensus) plus a two-tier Workers AI judge (`@cf/cloudflare/clef` → conditional `@cf/thinkingmachines/inkling-2-small`), orchestrated via 60-minute Queue clustering, Cloudflare Workflows (with a zero-concurrency 45s HTTP enrichment wait), persistent `rule_override_stats`, auto-drafted scoped WAF Exceptions (Wirefilter / Rulesets API / Terraform), and a per-zone OWASP Paranoia Level & Threshold simulator.
 
 ## Repository Layout
 
@@ -21,9 +21,10 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete blueprint, i
 ├── docs/
 │   └── ARCHITECTURE.md          # Complete platform architecture, math, SQL, and onboarding guide
 ├── db/
-│   └── migrations/              # D1 hot operational store migrations (0001..0005)
+│   └── migrations/              # D1 hot operational store migrations (0001..0008)
 ├── deployments/
 │   ├── schema.json              # JSON Schema for tool-agnostic deployment manifests
+│   ├── load-manifest.mjs        # Shared manifest loader read by all packages/*/cloudflare.config.ts
 │   ├── poc.example.yaml         # POC environment manifest template (example.com)
 │   └── organization.example.yaml # Multi-account organization manifest template
 ├── onboarding/                   # Standalone account onboarding kit (Bash + Terraform + Logpush/Canary JSONs)
@@ -32,17 +33,17 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete blueprint, i
 │   ├── canaries/                # Account-level Custom & Rate Limiting Canary rules (YAML)
 │   └── judges/                  # Bayesian log-odds priors & ensemble verdict thresholds (YAML)
 └── packages/
-    ├── shared/                  # Shared Basin/Logpush types, HPKE v3 decryptor, OWASP breakdown, normalizers
-    ├── ingest-worker/           # Logpush ingest gateway (logpush.example.com), HPKE decrypt, D1 hot caches, Basin & Queue fan-out
-    ├── judge-engine/            # Queue consumer, 6-group Bayesian ensemble + Two-Tier Clef/Inkling AI, IncidentJudgement & CVEFeedSync Workflows
-    ├── dashboard/               # Analyst Console SPA + API Worker (analyzer.example.com, Cloudflare Access + RS256 JWT verified)
-    ├── admin-dashboard/         # Live Ops & Onboarding Admin Console (admin.example.com, Cloudflare Access + RS256 JWT verified)
+    ├── shared/                  # Shared Basin/Logpush types, judge-config, HPKE v3 decryptor, OWASP breakdown, normalizers
+    ├── ingest-worker/           # Streaming Logpush ingest gateway (logpush.example.com), HPKE decrypt, D1 hot caches, Basin & Queue fan-out
+    ├── judge-engine/            # 60-min Queue clustering, 6-group Bayesian ensemble + Two-Tier Clef/Inkling AI, IncidentJudgement & CVEFeedSync Workflows
+    ├── dashboard/               # Analyst Console SPA + FP Tuning & WAF Exception Workbench (analyzer.example.com, Cloudflare Access + RS256 JWT verified)
+    ├── admin-dashboard/         # Live Ops, Enrichment/Calibration KPIs & Onboarding Admin Console (admin.example.com, Cloudflare Access + RS256 JWT verified)
     └── cost-calculator/         # Interactive Cost & Capacity Calculator (calculator.example.com, Cloudflare Access protected)
 ```
 
 ## Configuration Before Deploying
 
-All account-specific IDs, domains, and keys are templatized with placeholders. Before deploying to your Cloudflare account, replace the following placeholders in `packages/*/cloudflare.config.ts`, `deployments/*.yaml`, and `onboarding/`:
+All account-specific IDs, domains, and keys are templatized with placeholders in **`deployments/poc.example.yaml`** (and `deployments/organization.example.yaml`). Every Worker's `cloudflare.config.ts` loads its bindings automatically via `deployments/load-manifest.mjs` (`WAF_ENV=poc.example` by default, or pass `WAF_ENV=<your-env>` / `WAF_MANIFEST=<path>`). Before deploying to your Cloudflare account, populate these placeholders in your deployment manifest and `onboarding/`:
 
 | Placeholder | Description |
 | --- | --- |

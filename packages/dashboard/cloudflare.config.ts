@@ -1,7 +1,10 @@
 import { bindings, defineConfig } from "cf/config";
+import { loadDeploymentManifest } from "../../deployments/load-manifest.mjs";
+
+const m = loadDeploymentManifest();
 
 export default defineConfig({
-  accountId: "<YOUR_CLOUDFLARE_ACCOUNT_ID>",
+  accountId: m.accountId,
   worker: {
     name: "waf-analyzer-dashboard",
     entrypoint: "./src/worker/index.ts",
@@ -16,30 +19,30 @@ export default defineConfig({
         invocationLogs: true,
       },
     },
-    domains: ["analyzer.example.com"],
+    domains: [m.dashboardHost],
     assets: {
       notFoundHandling: "single-page-application",
       runWorkerFirst: ["/api/*"],
     },
     env: {
       OPS_DB: bindings.d1({
-        id: "<YOUR_D1_DATABASE_ID>",
-        name: "waf-analyzer-ops",
+        id: m.d1DatabaseId,
+        name: m.d1DatabaseName,
       }),
       VERDICTS_STREAM: bindings.pipeline({
-        streamId: "<YOUR_VERDICTS_STREAM_ID>",
+        streamId: m.verdictsStreamId,
       }),
       JUDGE_ENGINE: bindings.worker({
         worker: "waf-analyzer-judge",
       }),
       BASIN_SQL_TOKEN: bindings.secretsStoreSecret({
-        storeId: "<YOUR_SECRETS_STORE_ID>",
+        storeId: m.secretsStoreId,
         secretName: "waf_basin_sql_token",
       }),
-      ACCESS_TEAM_DOMAIN: bindings.text("https://<YOUR_TEAM_NAME>.cloudflareaccess.com"),
-      ACCESS_AUD: bindings.text("<YOUR_ANALYST_ACCESS_AUD>"),
-      ACCOUNT_ID: bindings.text("<YOUR_CLOUDFLARE_ACCOUNT_ID>"),
-      BASIN_BUCKET: bindings.text("waf-analyzer-lakehouse"),
+      ACCESS_TEAM_DOMAIN: bindings.text(m.accessTeamDomain),
+      ACCESS_AUD: bindings.text(m.dashboardAccessAud),
+      ACCOUNT_ID: bindings.text(m.accountId),
+      BASIN_BUCKET: bindings.text(m.r2Bucket),
     },
   },
 });

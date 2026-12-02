@@ -70,7 +70,7 @@ export const HTTP_FILTER_MODES = {
   unfiltered: {
     label: "Unfiltered (100% kept)",
     keepRatio: 1.0,
-    description: "Sends all account http_requests after filter_attack_traffic (expensive at scale).",
+    description: "Sends all account http_requests without a Logpush filter (expensive at scale).",
   },
   custom: {
     label: "Custom Keep %",

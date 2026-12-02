@@ -26,4 +26,6 @@ export interface AdminEnv {
   INGEST_URL: string;
   ANALYST_URL: string;
   CALCULATOR_URL: string;
+  /** Optional Slack/Teams/PagerDuty webhook URL for scheduled proactive SLO alerts. */
+  ALERT_WEBHOOK_URL?: string;
 }

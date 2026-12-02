@@ -1,7 +1,10 @@
 import { bindings, defineConfig, exports as cfExports, triggers } from "cf/config";
+import { loadDeploymentManifest } from "../../deployments/load-manifest.mjs";
+
+const m = loadDeploymentManifest();
 
 export default defineConfig({
-  accountId: "<YOUR_CLOUDFLARE_ACCOUNT_ID>",
+  accountId: m.accountId,
   worker: {
     name: "waf-analyzer-judge",
     entrypoint: "./src/index.ts",
@@ -18,8 +21,8 @@ export default defineConfig({
     },
     triggers: [
       triggers.queue({
-        name: "waf-triage-queue",
-        deadLetterQueue: "waf-triage-dlq",
+        name: m.triageQueueName,
+        deadLetterQueue: m.triageDlqName,
         maxBatchSize: 25,
         maxBatchTimeout: 5,
         maxRetries: 3,
@@ -28,15 +31,15 @@ export default defineConfig({
     ],
     exports: {
       IncidentJudgementWorkflow: cfExports.workflow({
-        name: "waf-incident-judgement",
+        name: m.incidentWorkflowName,
         defaultRetention: {
           successRetention: "24 hours",
           errorRetention: "3 days",
         },
       }),
       CVEFeedSyncWorkflow: cfExports.workflow({
-        name: "waf-cve-feed-sync",
-        schedules: "0 */4 * * *",
+        name: m.cveWorkflowName,
+        schedules: m.cveSyncCron,
         defaultRetention: {
           successRetention: "48 hours",
           errorRetention: "7 days",
@@ -45,20 +48,20 @@ export default defineConfig({
     },
     env: {
       OPS_DB: bindings.d1({
-        id: "<YOUR_D1_DATABASE_ID>",
-        name: "waf-analyzer-ops",
+        id: m.d1DatabaseId,
+        name: m.d1DatabaseName,
       }),
       VERDICTS_STREAM: bindings.pipeline({
-        streamId: "<YOUR_VERDICTS_STREAM_ID>",
+        streamId: m.verdictsStreamId,
       }),
       AI: bindings.ai(),
       INCIDENT_JUDGEMENT: bindings.workflow({
-        name: "waf-incident-judgement",
+        name: m.incidentWorkflowName,
         worker: "waf-analyzer-judge",
         exportName: "IncidentJudgementWorkflow",
       }),
       CVE_FEED_SYNC: bindings.workflow({
-        name: "waf-cve-feed-sync",
+        name: m.cveWorkflowName,
         worker: "waf-analyzer-judge",
         exportName: "CVEFeedSyncWorkflow",
       }),

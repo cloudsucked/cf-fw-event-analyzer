@@ -7,7 +7,7 @@ This self-contained package connects any Cloudflare account in your organization
 | Component | Purpose | Traffic Impact |
 | :--- | :--- | :--- |
 | **1. Logpush: `firewall_events`** | Streams WAF Managed, Canary, and security events to the Analyzer. | None (out-of-band logs) |
-| **2. Logpush: `http_requests` (`security_first`)** | Streams Bot Score, JA4, JS Detection, mTLS, and origin status for security/error requests (~95% filtered out before delivery). | None (out-of-band logs) |
+| **2. Logpush: `http_requests` (`security_first`)** | Streams Bot Score, JA4, JS Detection, mTLS, and origin status for security/error/Managed-WAF (`log` & `block`) requests (~95% of clean non-WAF traffic filtered out before delivery). | None (out-of-band logs) |
 | **3. WAF Matched Payload Logging Key** | Registers our shared X25519 **public** key on your Cloudflare Managed & OWASP rulesets so matched exploit payloads can be decrypted by the Analyzer. | None (logs only) |
 | **4. Passive Canary Rulesets (13 Custom + 6 Rate-Limit)** | Account-level `log`-only rules detecting recon (`.env`/`.git`), offensive scanners, encoding evasion, KEV/CVE probes, and 404/403/401 bursts to boost attacker confidence scoring. | **None (`action: log`)** |
 

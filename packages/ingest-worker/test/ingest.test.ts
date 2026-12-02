@@ -1,6 +1,14 @@
 import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
-import worker from "../src/index";
+import type { TriageEventItem } from "@firewall-analyzer/shared";
+import worker, {
+  TRIAGE_HARD_MSG_BYTES,
+  TRIAGE_MAX_BATCH_BYTES,
+  TRIAGE_MAX_BATCH_MESSAGES,
+  TRIAGE_MAX_MSG_BYTES,
+  chunkQueueSendBatches,
+  packTriageQueueMessages,
+} from "../src/index";
 import type { IngestEnv } from "../src/env";
 
 const OFFICIAL_PRIV_KEY = "uBS5eBttHrqkdY41kbZPdvYnNz8Vj0TvKIUpjB1y/GA=";
@@ -51,7 +59,7 @@ function createMockEnv() {
         }),
       ),
     },
-    DEFAULT_ACCOUNT_ID: "00000000000000000000000000000001",
+    DEFAULT_ACCOUNT_ID: "11111111111111111111111111111111",
   };
 
   return { env, firewallSent, httpSent, d1Batches, queueBatches };
@@ -75,9 +83,31 @@ describe("waf-analyzer-ingest worker", () => {
     expect(unauth.status).toBe(401);
   });
 
-  it("accepts Cloudflare Logpush ownership test probes cleanly", async () => {
+  it("accepts Cloudflare Logpush ownership test probes (tests, test, and empty body) cleanly", async () => {
     const { env, firewallSent } = createMockEnv();
-    const res = await worker.fetch(
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    // Official Cloudflare Logpush validation probe (`{"content":"tests"}`) sent as plain text with gzip header
+    const officialRes = await worker.fetch(
+      new Request("https://logpush.example.com/v1/firewall-events", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer top-secret-ingest-token",
+          "Content-Encoding": "gzip",
+        },
+        body: JSON.stringify({ content: "tests" }),
+      }),
+      env,
+    );
+    expect(officialRes.status).toBe(200);
+    expect(await officialRes.json()).toMatchObject({
+      ok: true,
+      testProbe: true,
+      probeReason: "validation_probe",
+    });
+
+    // Legacy singular `"test"` probe also accepted
+    const legacyRes = await worker.fetch(
       new Request("https://logpush.example.com/v1/firewall-events", {
         method: "POST",
         headers: {
@@ -88,9 +118,27 @@ describe("waf-analyzer-ingest worker", () => {
       }),
       env,
     );
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, testProbe: true });
+    expect(legacyRes.status).toBe(200);
+    expect(await legacyRes.json()).toMatchObject({ ok: true, testProbe: true });
+
+    // Empty body probe is logged and acknowledged
+    const emptyRes = await worker.fetch(
+      new Request("https://logpush.example.com/v1/firewall-events", {
+        method: "POST",
+        headers: { Authorization: "Bearer top-secret-ingest-token" },
+        body: "",
+      }),
+      env,
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toMatchObject({
+      ok: true,
+      testProbe: true,
+      probeReason: "empty_body",
+    });
+    expect(infoSpy).toHaveBeenCalled();
     expect(firewallSent).toHaveLength(0);
+    infoSpy.mockRestore();
   });
 
   it("ingests gzipped firewall_events, decrypts HPKE payloads, aggregates canaries, and queues Managed WAF events", async () => {
@@ -317,8 +365,8 @@ describe("waf-analyzer-ingest worker", () => {
     const { env, queueBatches } = createMockEnv();
     const ndjson = JSON.stringify({
       Datetime: "2026-11-27T06:49:58Z",
-      ZoneName: "shop.example.org",
-      RayID: "9900aabbccddeeff",
+      ZoneName: "staging.example.com",
+      RayID: "a60f322bf97fde0c",
       Action: "log",
       Source: "firewallManaged",
       RuleID: "6179ae15870a4bb7b2d480d4843b323c",
@@ -353,8 +401,8 @@ describe("waf-analyzer-ingest worker", () => {
     const { env, firewallSent, queueBatches } = createMockEnv();
     const ndjson = JSON.stringify({
       Datetime: "2026-11-28T23:33:21Z",
-      ZoneName: "shop.example.org",
-      RayID: "9900aabbccddeef0",
+      ZoneName: "staging.example.com",
+      RayID: "a61d2d57089c4bd5",
       Action: "block",
       Source: "firewallManaged",
       RuleID: "6f906b86376f49cea265be5acc45b807",
@@ -376,10 +424,133 @@ describe("waf-analyzer-ingest worker", () => {
     expect(queueBatches).toHaveLength(0);
   });
 
+  it("counts and logs malformed NDJSON lines without dropping valid records", async () => {
+    const { env, firewallSent } = createMockEnv();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const ndjson = [
+      "{not valid json",
+      JSON.stringify({
+        Datetime: "2026-11-28T10:00:00Z",
+        ZoneName: "example.com",
+        RayID: "ray-valid-1",
+        Action: "block",
+        Source: "firewallManaged",
+        RuleID: "rule-1",
+        ClientIP: "198.51.100.5",
+        ClientRequestPath: "/login",
+      }),
+      "truncated{line",
+    ].join("\n");
+
+    const res = await worker.fetch(
+      new Request("https://logpush.example.com/v1/firewall-events", {
+        method: "POST",
+        headers: { Authorization: "Bearer top-secret-ingest-token" },
+        body: ndjson,
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      received: 1,
+      malformedLines: 2,
+      streamed: 1,
+    });
+    expect(firewallSent).toHaveLength(1);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("skipped 2 malformed NDJSON line(s)"));
+    warnSpy.mockRestore();
+  });
+
+  it("streams large gzipped NDJSON uploads in multiple bounded slices", async () => {
+    const { env, firewallSent } = createMockEnv();
+    const lines: string[] = [];
+    for (let i = 0; i < 1_250; i++) {
+      lines.push(
+        JSON.stringify({
+          Datetime: "2026-11-28T12:00:00Z",
+          ZoneName: "example.com",
+          RayID: `ray-stream-${i}`,
+          Action: "log",
+          Source: "firewallCustom",
+          RuleID: "rule-custom-stream",
+          ClientIP: "198.51.100.99",
+          ClientRequestPath: `/items/${i}`,
+        }),
+      );
+    }
+    const gz = gzipSync(Buffer.from(lines.join("\n"), "utf8"));
+    const res = await worker.fetch(
+      new Request("https://logpush.example.com/v1/firewall-events", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer top-secret-ingest-token",
+          "Content-Encoding": "gzip",
+        },
+        body: gz,
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      received: 1_250,
+      streamed: 1_250,
+      malformedLines: 0,
+    });
+    expect(firewallSent).toHaveLength(1_250);
+    // 1,250 records with 1,000-record slices must flush Basin send() at least twice
+    expect(vi.mocked(env.FIREWALL_STREAM.send).mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("bounds Queue messages under 60 KB / 128 KB and sendBatch under 220 KB / 100 msgs", () => {
+    const makeItem = (idx: number, payloadLen: number): TriageEventItem => ({
+      account_id: "acct-1",
+      zone_name: "example.com",
+      ray_id: `ray-${idx}`,
+      event_ts: "2026-11-28T12:00:00Z",
+      action: "block",
+      source: "firewallManaged",
+      rule_id: "rule-sqli",
+      client_ip: "198.51.100.10",
+      path_template: "/api/search",
+      matched_data_decrypted: "A".repeat(payloadLen),
+    });
+
+    // 60 events × 6 KB each = ~360 KB total -> must split into <=60 KB messages and >=2 sendBatch calls (<=220 KB each)
+    const items = Array.from({ length: 60 }, (_, i) => makeItem(i, 6_000));
+    const packed = packTriageQueueMessages(items, "2026-11-28T12:00:00.000Z");
+    expect(packed.length).toBeGreaterThan(5);
+    for (const msg of packed) {
+      expect(msg.bytes).toBeLessThanOrEqual(TRIAGE_MAX_MSG_BYTES);
+      const actualBytes = new TextEncoder().encode(JSON.stringify(msg.request.body)).byteLength;
+      expect(actualBytes).toBeLessThanOrEqual(TRIAGE_MAX_MSG_BYTES);
+    }
+
+    const batches = chunkQueueSendBatches(packed);
+    expect(batches.length).toBeGreaterThanOrEqual(2);
+    for (const batch of batches) {
+      expect(batch.length).toBeLessThanOrEqual(TRIAGE_MAX_BATCH_MESSAGES);
+      const totalBytes = batch.reduce(
+        (sum, req) => sum + new TextEncoder().encode(JSON.stringify(req.body)).byteLength,
+        0,
+      );
+      expect(totalBytes).toBeLessThanOrEqual(TRIAGE_MAX_BATCH_BYTES);
+    }
+
+    // Single pathological 150 KB event is safely truncated below the 128 KB per-message hard cap
+    const giantPacked = packTriageQueueMessages([makeItem(999, 150_000)], "2026-11-28T12:00:00.000Z");
+    expect(giantPacked).toHaveLength(1);
+    const giantBytes = new TextEncoder().encode(JSON.stringify(giantPacked[0].request.body)).byteLength;
+    expect(giantBytes).toBeLessThanOrEqual(TRIAGE_HARD_MSG_BYTES);
+    expect(giantPacked[0].request.body.events[0].matched_data_decrypted).toContain("...[truncated]");
+  });
+
   it("prunes expired D1 rows on scheduled trigger", async () => {
     const { env, d1Batches } = createMockEnv();
     await worker.scheduled({} as ScheduledController, env);
     expect(d1Batches).toHaveLength(1);
-    expect(d1Batches[0]).toHaveLength(7);
+    expect(d1Batches[0]).toHaveLength(8);
   });
 });
