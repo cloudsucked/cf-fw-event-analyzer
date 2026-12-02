@@ -24,6 +24,7 @@ export interface IngestTimeBucket {
 export interface OnboardedZoneRow {
   accountId: string;
   accountName: string | null;
+  accountNameSource: "cloudflare_api" | "directory" | "none";
   isPlatformAccount: boolean;
   zoneName: string;
   firewallRecords: number;
@@ -1208,20 +1209,79 @@ async function collectAccountNamesFromApi(
   token: string,
 ): Promise<Map<string, string>> {
   const names = new Map<string, string>();
-  const res = await fetchJsonWithTimeout<{
-    success?: boolean;
-    result?: Array<{ id?: string; name?: string }>;
-  }>("https://api.cloudflare.com/client/v4/accounts?per_page=50", {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.ok && Array.isArray(res.data?.result)) {
+  const maxPages = 5;
+  for (let page = 1; page <= maxPages; page++) {
+    const res = await fetchJsonWithTimeout<{
+      success?: boolean;
+      result?: Array<{ id?: string; name?: string }>;
+      result_info?: { total_pages?: number };
+    }>(`https://api.cloudflare.com/client/v4/accounts?per_page=50&page=${page}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok || !Array.isArray(res.data?.result)) break;
     for (const acc of res.data.result) {
       if (acc.id && acc.name) {
         names.set(acc.id, acc.name);
       }
     }
+    const totalPages = res.data.result_info?.total_pages;
+    if (res.data.result.length < 50 || (typeof totalPages === "number" && page >= totalPages)) {
+      break;
+    }
   }
   return names;
+}
+
+async function upsertSyncedAccountNames(
+  db: D1Database,
+  apiAccountNames: Map<string, string>,
+  existingDirNames: Map<string, string>,
+): Promise<number> {
+  const changed: Array<[string, string]> = [];
+  for (const [id, liveName] of apiAccountNames.entries()) {
+    if (existingDirNames.get(id) !== liveName) {
+      changed.push([id, liveName]);
+    }
+  }
+  if (changed.length === 0) return 0;
+
+  try {
+    const nowIso = new Date().toISOString();
+    const stmt = db.prepare(
+      `INSERT INTO account_directory (account_id, account_name, updated_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(account_id) DO UPDATE SET
+         account_name = excluded.account_name,
+         updated_at = excluded.updated_at`,
+    );
+    const batch = changed.map(([id, name]) => stmt.bind(id, name, nowIso));
+    for (let i = 0; i < batch.length; i += 50) {
+      await db.batch(batch.slice(i, i + 50));
+    }
+    return changed.length;
+  } catch (err) {
+    console.warn("Failed syncing live Cloudflare account names to D1 account_directory:", err);
+    return 0;
+  }
+}
+
+export async function syncAccountNamesFromCloudflare(env: AdminEnv): Promise<number> {
+  const token = await env.ADMIN_API_TOKEN.get().catch(() => null);
+  if (!token) return 0;
+  const [apiNames, dirRes] = await Promise.all([
+    collectAccountNamesFromApi(token),
+    env.OPS_DB.prepare(`SELECT account_id, account_name FROM account_directory`)
+      .all<{ account_id: string; account_name: string }>()
+      .catch(() => ({ results: [] as Array<{ account_id: string; account_name: string }> })),
+  ]);
+  if (apiNames.size === 0) return 0;
+  const existing = new Map<string, string>();
+  for (const row of dirRes.results ?? []) {
+    if (row.account_id && row.account_name) {
+      existing.set(row.account_id, row.account_name);
+    }
+  }
+  return upsertSyncedAccountNames(env.OPS_DB, apiNames, existing);
 }
 
 async function collectD1Metadata(
@@ -1613,13 +1673,29 @@ export async function collectAdminHealth(
     });
   }
 
-  // Build resolved account name map: Cloudflare API names, overridden by explicit D1 account_directory names
-  const accountNameById = new Map<string, string>(apiAccountNames);
+  // Build resolved account name map: D1 account_directory baseline, overridden by live Cloudflare API names
+  const accountDirById = new Map<string, string>();
   for (const row of accountDirRows) {
     if (row.account_id && row.account_name) {
-      accountNameById.set(row.account_id, row.account_name);
+      accountDirById.set(row.account_id, row.account_name);
     }
   }
+
+  // Keep D1 account_directory automatically synced with live Cloudflare API renames so the Analyzer Dashboard reflects them too
+  if (apiAccountNames.size > 0) {
+    await upsertSyncedAccountNames(env.OPS_DB, apiAccountNames, accountDirById);
+  }
+
+  const accountNameById = new Map<string, string>(accountDirById);
+  for (const [id, name] of apiAccountNames.entries()) {
+    accountNameById.set(id, name);
+  }
+
+  const resolveAccountNameSource = (accountId: string): "cloudflare_api" | "directory" | "none" => {
+    if (apiAccountNames.has(accountId)) return "cloudflare_api";
+    if (accountDirById.has(accountId)) return "directory";
+    return "none";
+  };
 
   // Merge onboarded accounts/zones from ingest_metrics_1m + incidents
   const zoneMap = new Map<string, OnboardedZoneRow>();
@@ -1632,6 +1708,7 @@ export async function collectAdminHealth(
     zoneMap.set(key, {
       accountId,
       accountName: accountNameById.get(accountId) ?? null,
+      accountNameSource: resolveAccountNameSource(accountId),
       isPlatformAccount: accountId === env.ACCOUNT_ID,
       zoneName,
       firewallRecords: Number(row.fw_records ?? 0),
@@ -1664,6 +1741,7 @@ export async function collectAdminHealth(
       zoneMap.set(key, {
         accountId,
         accountName: accountNameById.get(accountId) ?? null,
+        accountNameSource: resolveAccountNameSource(accountId),
         isPlatformAccount: accountId === env.ACCOUNT_ID,
         zoneName,
         firewallRecords: 0,

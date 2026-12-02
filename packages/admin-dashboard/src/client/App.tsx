@@ -992,8 +992,18 @@ export function App() {
                               type="button"
                               className={`pill ${row.isPlatformAccount ? "pill-neutral" : "pill-info"}`}
                               style={{ cursor: "pointer", border: "none" }}
-                              title={`${row.accountId} — Click to edit friendly Account Name`}
+                              title={
+                                row.accountNameSource === "cloudflare_api"
+                                  ? `${row.accountId} — Live-synced from Cloudflare API (rename in Cloudflare Dashboard)`
+                                  : `${row.accountId} — Click to edit friendly Account Name`
+                              }
                               onClick={async () => {
+                                if (row.accountNameSource === "cloudflare_api") {
+                                  setToast(
+                                    `"${row.accountName}" is live-synced from Cloudflare API — rename it in the Cloudflare Dashboard and refresh.`,
+                                  );
+                                  return;
+                                }
                                 const current = row.accountName ?? "";
                                 const next = window.prompt(
                                   `Set friendly Account Name for ${row.accountId}:`,

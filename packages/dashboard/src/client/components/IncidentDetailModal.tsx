@@ -79,6 +79,13 @@ export function IncidentDetailModal({
             </div>
             {detail && (
               <div className="muted" style={{ fontSize: "0.78rem" }}>
+                <span
+                  className="badge badge-neutral"
+                  style={{ marginRight: 6 }}
+                  title={detail.incident.account_id}
+                >
+                  {detail.incident.account_name ?? `${detail.incident.account_id.slice(0, 12)}…`}
+                </span>
                 <strong>{detail.incident.zone_name}</strong> ·{" "}
                 {detail.incident.sample_method ?? "HTTP"}{" "}
                 <span className="mono">

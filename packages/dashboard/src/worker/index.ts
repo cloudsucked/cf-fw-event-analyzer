@@ -260,15 +260,17 @@ export async function handleApiRequest(
     }
     if (search) {
       const like = `%${search}%`;
-      params.push(like, like, like, like);
-      const b = params.length - 3;
-      where.push(`(i.client_ip LIKE ?${b} OR i.path_template LIKE ?${b + 1} OR i.rule_id LIKE ?${b + 2} OR COALESCE(i.rule_description, '') LIKE ?${b + 3})`);
+      params.push(like, like, like, like, like);
+      const b = params.length - 4;
+      where.push(
+        `(i.client_ip LIKE ?${b} OR i.path_template LIKE ?${b + 1} OR i.rule_id LIKE ?${b + 2} OR COALESCE(i.rule_description, '') LIKE ?${b + 3} OR COALESCE(ad.account_name, '') LIKE ?${b + 4})`,
+      );
     }
 
     params.push(limit);
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const res = await env.OPS_DB.prepare(
-      `SELECT i.incident_id, i.account_id, i.zone_name, i.rule_id,
+      `SELECT i.incident_id, i.account_id, ad.account_name AS account_name, i.zone_name, i.rule_id,
               COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
               COALESCE(i.ruleset_name, c.ruleset_name) AS ruleset_name,
               i.rule_description, i.action, i.source, i.path_template, i.sample_path,
@@ -280,6 +282,7 @@ export async function handleApiRequest(
               i.analyst_email, i.override_reason, i.first_seen_ts, i.last_seen_ts, i.decided_at
        FROM incidents i
        LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
+       LEFT JOIN account_directory ad ON ad.account_id = i.account_id
        ${whereSql}
        ORDER BY i.last_seen_ts DESC
        LIMIT ?${params.length}`,
@@ -426,10 +429,12 @@ export async function handleApiRequest(
 
     if (method === "GET" && !subAction) {
       const incident = await env.OPS_DB.prepare(
-        `SELECT i.*, COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
+        `SELECT i.*, ad.account_name AS account_name,
+                COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
                 COALESCE(i.ruleset_name, c.ruleset_name) AS ruleset_name
          FROM incidents i
          LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
+         LEFT JOIN account_directory ad ON ad.account_id = i.account_id
          WHERE i.incident_id = ?1`,
       )
         .bind(incidentId)

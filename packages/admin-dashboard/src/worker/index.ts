@@ -2,7 +2,12 @@ import { recordWorkerError } from "@firewall-analyzer/shared";
 import { extractAccessJwt, verifyAccessJwt, type VerifiedAccessIdentity } from "./access-auth";
 import type { AdminEnv } from "./env";
 import { buildOnboardingZip } from "./onboarding-bundle";
-import { collectAdminHealth, dispatchAlertWebhook, parseTelemetryWindow } from "./telemetry";
+import {
+  collectAdminHealth,
+  dispatchAlertWebhook,
+  parseTelemetryWindow,
+  syncAccountNamesFromCloudflare,
+} from "./telemetry";
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -328,8 +333,14 @@ export default {
     }
   },
 
-  // Proactive SLO Webhook Dispatcher (runs on cron if ALERT_WEBHOOK_URL is configured)
+  // Proactive SLO Webhook Dispatcher + Cloudflare Account Name Directory Sync (every 15 min)
   async scheduled(_controller: ScheduledController, env: AdminEnv): Promise<void> {
+    try {
+      await syncAccountNamesFromCloudflare(env);
+    } catch (err) {
+      console.warn("Scheduled account name sync failed:", err);
+    }
+
     if (!env.ALERT_WEBHOOK_URL) return;
     try {
       const payload = await collectAdminHealth(env, "60m");

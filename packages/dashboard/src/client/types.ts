@@ -33,6 +33,7 @@ export interface OverviewResponse {
 export interface IncidentSummary {
   incident_id: string;
   account_id: string;
+  account_name?: string | null;
   zone_name: string;
   rule_id: string;
   ruleset_id: string | null;
@@ -70,6 +71,8 @@ export interface IncidentSummary {
 
 export interface CollapsedCampaignSummary {
   collapseKey: string;
+  account_id: string;
+  account_name?: string | null;
   attackFamily: string;
   attackLabel: string;
   ruleset_id: string | null;

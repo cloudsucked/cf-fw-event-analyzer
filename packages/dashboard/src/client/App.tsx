@@ -25,6 +25,7 @@ import {
 type TabId = "incidents" | "fp_tuning" | "canaries" | "cves" | "sql";
 type CampaignSortKey =
   | "verdict"
+  | "account"
   | "ruleset"
   | "zone"
   | "action"
@@ -68,6 +69,7 @@ export default function App() {
   const [cves, setCves] = useState<CveRow[]>([]);
 
   const [verdictFilter, setVerdictFilter] = useState<string>("ALL");
+  const [accountFilter, setAccountFilter] = useState<string>("ALL");
   const [zoneFilter, setZoneFilter] = useState<string>("ALL");
   const [rulesetFilter, setRulesetFilter] = useState<string>("ALL");
   const [actionFilter, setActionFilter] = useState<string>("ALL");
@@ -198,6 +200,17 @@ export default function App() {
     setDetail(null);
   }, []);
 
+  const accountOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of campaigns) {
+      if (c.account_id) map.set(c.account_id, c.account_name ?? `${c.account_id.slice(0, 12)}…`);
+    }
+    for (const i of incidents) {
+      if (i.account_id) map.set(i.account_id, i.account_name ?? `${i.account_id.slice(0, 12)}…`);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  }, [campaigns, incidents]);
+
   const rulesetOptions = useMemo(() => {
     const set = new Set<string>();
     for (const c of campaigns) set.add(rulesetBadgeMeta(c.ruleset_name, c.ruleset_id).label);
@@ -219,6 +232,7 @@ export default function App() {
 
   const filteredSortedCampaigns = useMemo(() => {
     const list = campaigns.filter((c) => {
+      if (accountFilter !== "ALL" && c.account_id !== accountFilter) return false;
       const rsLabel = rulesetBadgeMeta(c.ruleset_name, c.ruleset_id).label;
       if (rulesetFilter !== "ALL" && rsLabel !== rulesetFilter) return false;
       if (actionFilter !== "ALL" && c.representative.action !== actionFilter) return false;
@@ -236,6 +250,9 @@ export default function App() {
       switch (sortKey) {
         case "verdict":
           cmp = String(a.verdict ?? "").localeCompare(String(b.verdict ?? ""));
+          break;
+        case "account":
+          cmp = (a.account_name ?? a.account_id).localeCompare(b.account_name ?? b.account_id);
           break;
         case "ruleset":
           cmp =
@@ -272,10 +289,20 @@ export default function App() {
       if (cmp !== 0) return cmp * dir;
       return b.lastSeenTs.localeCompare(a.lastSeenTs);
     });
-  }, [campaigns, rulesetFilter, actionFilter, sourceFilter, payloadFilter, sortKey, sortDir]);
+  }, [
+    campaigns,
+    accountFilter,
+    rulesetFilter,
+    actionFilter,
+    sourceFilter,
+    payloadFilter,
+    sortKey,
+    sortDir,
+  ]);
 
   const filteredSortedIncidents = useMemo(() => {
     const list = incidents.filter((inc) => {
+      if (accountFilter !== "ALL" && inc.account_id !== accountFilter) return false;
       const rsLabel = rulesetBadgeMeta(inc.ruleset_name, inc.ruleset_id).label;
       if (rulesetFilter !== "ALL" && rsLabel !== rulesetFilter) return false;
       if (actionFilter !== "ALL" && inc.action !== actionFilter) return false;
@@ -293,6 +320,9 @@ export default function App() {
       switch (sortKey) {
         case "verdict":
           cmp = String(a.verdict ?? a.status).localeCompare(String(b.verdict ?? b.status));
+          break;
+        case "account":
+          cmp = (a.account_name ?? a.account_id).localeCompare(b.account_name ?? b.account_id);
           break;
         case "ruleset":
           cmp =
@@ -326,7 +356,16 @@ export default function App() {
       if (cmp !== 0) return cmp * dir;
       return b.last_seen_ts.localeCompare(a.last_seen_ts);
     });
-  }, [incidents, rulesetFilter, actionFilter, sourceFilter, payloadFilter, sortKey, sortDir]);
+  }, [
+    incidents,
+    accountFilter,
+    rulesetFilter,
+    actionFilter,
+    sourceFilter,
+    payloadFilter,
+    sortKey,
+    sortDir,
+  ]);
 
   const currentRowIndex = useMemo(() => {
     if (!selectedId) return -1;
@@ -640,6 +679,19 @@ export default function App() {
             </select>
 
             <select
+              aria-label="Filter by account"
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+            >
+              <option value="ALL">All Accounts</option>
+              {accountOptions.map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </select>
+
+            <select
               aria-label="Filter by zone"
               value={zoneFilter}
               onChange={(e) => setZoneFilter(e.target.value)}
@@ -703,12 +755,13 @@ export default function App() {
 
             <input
               type="search"
-              placeholder="Search IP, path template, rule ID, or description..."
+              placeholder="Search account, IP, path template, rule ID, or description..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
 
             {(verdictFilter !== "ALL" ||
+              accountFilter !== "ALL" ||
               zoneFilter !== "ALL" ||
               rulesetFilter !== "ALL" ||
               actionFilter !== "ALL" ||
@@ -719,6 +772,7 @@ export default function App() {
                 className="btn"
                 onClick={() => {
                   setVerdictFilter("ALL");
+                  setAccountFilter("ALL");
                   setZoneFilter("ALL");
                   setRulesetFilter("ALL");
                   setActionFilter("ALL");
@@ -760,6 +814,7 @@ export default function App() {
                     {(
                       [
                         ["verdict", "Verdict"],
+                        ["account", "Account"],
                         ["ruleset", "Ruleset / OWASP"],
                         ["zone", "Zone / Attack / Path"],
                         ["action", "Action / Source"],
@@ -791,7 +846,7 @@ export default function App() {
                     <>
                       {filteredSortedCampaigns.length === 0 && (
                         <tr>
-                          <td colSpan={8} className="muted">
+                          <td colSpan={9} className="muted">
                             No campaigns match the current filters.
                           </td>
                         </tr>
@@ -822,6 +877,15 @@ export default function App() {
                                   </span>
                                 </div>
                               )}
+                            </td>
+                            <td>
+                              <span
+                                className="badge badge-neutral"
+                                title={camp.account_id}
+                                style={{ whiteSpace: "nowrap" }}
+                              >
+                                {camp.account_name ?? `${camp.account_id.slice(0, 12)}…`}
+                              </span>
                             </td>
                             <td>
                               <span
@@ -902,7 +966,7 @@ export default function App() {
                     <>
                       {filteredSortedIncidents.length === 0 && (
                         <tr>
-                          <td colSpan={8} className="muted">
+                          <td colSpan={9} className="muted">
                             No incidents match the current filters.
                           </td>
                         </tr>
@@ -928,6 +992,15 @@ export default function App() {
                                   override
                                 </div>
                               )}
+                            </td>
+                            <td>
+                              <span
+                                className="badge badge-neutral"
+                                title={inc.account_id}
+                                style={{ whiteSpace: "nowrap" }}
+                              >
+                                {inc.account_name ?? `${inc.account_id.slice(0, 12)}…`}
+                              </span>
                             </td>
                             <td>
                               <span

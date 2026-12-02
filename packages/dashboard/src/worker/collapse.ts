@@ -3,6 +3,7 @@ import type { OwaspParanoiaBreakdown } from "@firewall-analyzer/shared";
 export interface CollapsibleIncidentRow {
   incident_id: string;
   account_id: string;
+  account_name?: string | null;
   zone_name: string;
   rule_id: string;
   ruleset_id: string | null;
@@ -40,6 +41,8 @@ export interface CollapsibleIncidentRow {
 
 export interface CollapsedCampaign {
   collapseKey: string;
+  account_id: string;
+  account_name: string | null;
   attackFamily: string;
   attackLabel: string;
   ruleset_id: string | null;
@@ -208,6 +211,8 @@ export function collapseIncidentRows(rows: CollapsibleIncidentRow[]): CollapsedC
 
     campaigns.push({
       collapseKey,
+      account_id: representative.account_id,
+      account_name: representative.account_name ?? null,
       attackFamily,
       attackLabel,
       ruleset_id: representative.ruleset_id ?? null,
