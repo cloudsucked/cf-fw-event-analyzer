@@ -296,7 +296,7 @@ export function App() {
   const acctOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const r of data?.accounts ?? []) {
-      const label = r.accountName ? `${r.accountName} (${r.accountId.slice(0, 8)}…)` : r.accountId;
+      const label = r.accountName ?? `${r.accountId.slice(0, 12)}…`;
       map.set(r.accountId, label);
     }
     return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
@@ -988,14 +988,11 @@ export function App() {
                       filteredSortedAccounts.map((row) => (
                         <tr key={`${row.accountId}-${row.zoneName}`}>
                           <td>
-                            <div className="mono" title={row.accountId}>
-                              {row.accountId.slice(0, 12)}…
-                            </div>
                             <button
                               type="button"
                               className={`pill ${row.isPlatformAccount ? "pill-neutral" : "pill-info"}`}
-                              style={{ marginTop: 3, cursor: "pointer", border: "none" }}
-                              title="Click to edit friendly Account Name"
+                              style={{ cursor: "pointer", border: "none" }}
+                              title={`${row.accountId} — Click to edit friendly Account Name`}
                               onClick={async () => {
                                 const current = row.accountName ?? "";
                                 const next = window.prompt(
@@ -1026,7 +1023,7 @@ export function App() {
                               }}
                             >
                               {row.accountName ??
-                                (row.isPlatformAccount ? "Platform" : "Unnamed Account")}
+                                (row.isPlatformAccount ? "Platform" : `${row.accountId.slice(0, 12)}…`)}
                             </button>
                           </td>
                           <td className="mono" style={{ fontWeight: 600 }}>
