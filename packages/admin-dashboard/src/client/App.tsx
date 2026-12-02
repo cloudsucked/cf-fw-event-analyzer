@@ -276,6 +276,7 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [workerErrorFilter, setWorkerErrorFilter] = useState<string>("ALL");
   const [expandedErrorId, setExpandedErrorId] = useState<string | null>(null);
+  const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(false);
   const [acctFilterAccount, setAcctFilterAccount] = useState<string>("ALL");
   const [acctFilterHpke, setAcctFilterHpke] = useState<string>("ALL");
   const [acctFilterSearch, setAcctFilterSearch] = useState<string>("");
@@ -395,6 +396,15 @@ export function App() {
     }, 30_000);
     return () => clearInterval(id);
   }, [autoRefresh, windowVal, loadHealth]);
+
+  useEffect(() => {
+    if (!showOnboardingModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowOnboardingModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showOnboardingModal]);
 
   async function handleDownloadZip() {
     setDownloading(true);
@@ -527,6 +537,16 @@ export function App() {
             onClick={() => loadHealth(windowVal)}
           >
             {loading ? "Refreshing..." : "Refresh"}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!data}
+            onClick={() => setShowOnboardingModal(true)}
+            title="Download standalone Customer Onboarding Package (.zip) & copy gateway credentials"
+          >
+            Onboarding Kit (.zip)
           </button>
 
           {data?.platform.analystUrl && (
@@ -677,91 +697,6 @@ export function App() {
             </div>
           </section>
 
-          {/* Customer Onboarding Package Card */}
-          <section className="section-grid">
-            <div className="card onboarding-card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Customer Onboarding Package (.zip)</h2>
-                  <div className="card-subtitle">
-                    Standalone shell scripts (+x), Logpush manifests, Canary rulesets, and Terraform
-                    module to connect any external Cloudflare account to this analyzer.
-                  </div>
-                </div>
-                <span className="pill pill-info">Zero Platform Credentials Shared</span>
-              </div>
-
-              <div className="onboarding-grid">
-                <div>
-                  <div className="kv-row">
-                    <span>
-                      <strong style={{ color: "var(--muted)" }}>Ingest Gateway:</strong>{" "}
-                      <span className="mono">{data.platform.ingestUrl}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => copyText("Ingest URL", data.platform.ingestUrl)}
-                    >
-                      Copy
-                    </button>
-                  </div>
-                  <div className="kv-row">
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                      <strong style={{ color: "var(--muted)" }}>HPKE X25519 Public Key:</strong>{" "}
-                      <span className="mono">{data.platform.hpkePublicKey}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => copyText("HPKE Public Key", data.platform.hpkePublicKey)}
-                    >
-                      Copy
-                    </button>
-                  </div>
-                  <div className="card-subtitle">
-                    Bundle includes: <span className="mono">onboard.sh</span>,{" "}
-                    <span className="mono">verify.sh</span>, <span className="mono">offboard.sh</span>,{" "}
-                    <span className="mono">logpush/*.json</span>,{" "}
-                    <span className="mono">rulesets/*.json</span>,{" "}
-                    <span className="mono">terraform/*</span>, and <span className="mono">README.md</span>.
-                  </div>
-                </div>
-
-                <div>
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={includeSecret}
-                      onChange={(e) => setIncludeSecret(e.target.checked)}
-                    />
-                    <span>
-                      <strong>Pre-fill onboard.env with live INGEST_SECRET</strong>
-                      <br />
-                      <span style={{ color: "var(--muted)", fontSize: 11.5 }}>
-                        Checked by default for turnkey onboarding. Uncheck to download a secret-free
-                        template. Every download is audited in D1.
-                      </span>
-                    </span>
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    style={{ width: "100%", justifyContent: "center", padding: "10px 14px" }}
-                    disabled={downloading}
-                    onClick={handleDownloadZip}
-                  >
-                    {downloading
-                      ? "Building ZIP Archive..."
-                      : includeSecret
-                        ? "Download Onboarding Package (.zip — Ready to Run)"
-                        : "Download Onboarding Package (.zip — Template Only)"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-
           {/* Ingest Volume + Onboarded Accounts Matrix */}
           <section className="section-grid">
             <div className="card">
@@ -832,247 +767,6 @@ export function App() {
                             {job.errorMessage
                               ? `${formatLocalTime(job.lastError)} — ${job.errorMessage}`
                               : "None"}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-
-          {/* Onboarded Accounts & Zones Matrix */}
-          <section className="section-grid">
-            <div className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Onboarded Accounts &amp; Zones Matrix</h2>
-                  <div className="card-subtitle">
-                    Unified visibility across onboarded accounts pushing via{" "}
-                    <span className="mono">x-source-account-id</span> · Click any column header to
-                    sort, or click an Account pill to rename
-                  </div>
-                </div>
-                <span className="pill pill-info">
-                  {filteredSortedAccounts.length} / {data.accounts.length} Zone(s)
-                </span>
-              </div>
-
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 8,
-                  marginBottom: 12,
-                  alignItems: "center",
-                }}
-              >
-                <select
-                  aria-label="Filter by account"
-                  value={acctFilterAccount}
-                  onChange={(e) => setAcctFilterAccount(e.target.value)}
-                  style={{
-                    background: "var(--surface-2, #0f172a)",
-                    color: "var(--text)",
-                    border: "1px solid var(--border)",
-                    borderRadius: 6,
-                    padding: "6px 10px",
-                    fontSize: 12,
-                  }}
-                >
-                  <option value="ALL">All Accounts ({acctOptions.length})</option>
-                  {acctOptions.map(([id, label]) => (
-                    <option key={id} value={id}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  aria-label="Filter by HPKE health"
-                  value={acctFilterHpke}
-                  onChange={(e) => setAcctFilterHpke(e.target.value)}
-                  style={{
-                    background: "var(--surface-2, #0f172a)",
-                    color: "var(--text)",
-                    border: "1px solid var(--border)",
-                    borderRadius: 6,
-                    padding: "6px 10px",
-                    fontSize: 12,
-                  }}
-                >
-                  <option value="ALL">All HPKE Status</option>
-                  <option value="healthy">HPKE OK</option>
-                  <option value="mismatch">HPKE FAIL</option>
-                  <option value="none">No Payloads</option>
-                </select>
-
-                <input
-                  type="search"
-                  placeholder="Filter account name, ID, or zone..."
-                  value={acctFilterSearch}
-                  onChange={(e) => setAcctFilterSearch(e.target.value)}
-                  style={{
-                    flex: "1 1 220px",
-                    background: "var(--surface-2, #0f172a)",
-                    color: "var(--text)",
-                    border: "1px solid var(--border)",
-                    borderRadius: 6,
-                    padding: "6px 10px",
-                    fontSize: 12,
-                  }}
-                />
-
-                {(acctFilterAccount !== "ALL" ||
-                  acctFilterHpke !== "ALL" ||
-                  acctFilterSearch.trim() !== "") && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setAcctFilterAccount("ALL");
-                      setAcctFilterHpke("ALL");
-                      setAcctFilterSearch("");
-                    }}
-                  >
-                    Clear Filters
-                  </button>
-                )}
-              </div>
-
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      {(
-                        [
-                          ["account", "Account"],
-                          ["zone", "Zone"],
-                          ["fw", `FW Events (${data.window})`],
-                          ["http", `HTTP Events (${data.window})`],
-                          ["volume", `Volume (${data.window})`],
-                          ["hpke", "HPKE Decryption"],
-                          ["canaries", "Canaries"],
-                          ["incidents", "Incidents (Total)"],
-                          ["lastSeen", "Last Seen (Local)"],
-                        ] as Array<[AccountSortKey, string]>
-                      ).map(([key, label]) => {
-                        const active = acctSortKey === key;
-                        return (
-                          <th
-                            key={key}
-                            onClick={() => toggleAcctSort(key)}
-                            style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                            title={`Sort by ${label}`}
-                          >
-                            {label}{" "}
-                            <span style={{ opacity: active ? 1 : 0.35, fontSize: 10 }}>
-                              {active ? (acctSortDir === "asc" ? "▲" : "▼") : "⇅"}
-                            </span>
-                          </th>
-                        );
-                      })}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredSortedAccounts.length === 0 ? (
-                      <tr>
-                        <td colSpan={9} style={{ color: "var(--muted)" }}>
-                          {data.accounts.length === 0
-                            ? "No zones observed yet."
-                            : "No accounts or zones match the active filters."}
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredSortedAccounts.map((row) => (
-                        <tr key={`${row.accountId}-${row.zoneName}`}>
-                          <td>
-                            <button
-                              type="button"
-                              className={`pill ${row.isPlatformAccount ? "pill-neutral" : "pill-info"}`}
-                              style={{ cursor: "pointer", border: "none" }}
-                              title={
-                                row.accountNameSource === "cloudflare_api"
-                                  ? `${row.accountId} — Live-synced from Cloudflare API (rename in Cloudflare Dashboard)`
-                                  : `${row.accountId} — Click to edit friendly Account Name`
-                              }
-                              onClick={async () => {
-                                if (row.accountNameSource === "cloudflare_api") {
-                                  setToast(
-                                    `"${row.accountName}" is live-synced from Cloudflare API — rename it in the Cloudflare Dashboard and refresh.`,
-                                  );
-                                  return;
-                                }
-                                const current = row.accountName ?? "";
-                                const next = window.prompt(
-                                  `Set friendly Account Name for ${row.accountId}:`,
-                                  current,
-                                );
-                                if (!next || !next.trim() || next.trim() === current) return;
-                                try {
-                                  const res = await fetch("/api/ops/account-name", {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json" },
-                                    body: JSON.stringify({
-                                      accountId: row.accountId,
-                                      accountName: next.trim(),
-                                    }),
-                                  });
-                                  const json = (await res.json()) as { ok?: boolean; error?: string };
-                                  if (!res.ok || !json.ok) {
-                                    throw new Error(json.error ?? `HTTP ${res.status}`);
-                                  }
-                                  setToast(`Updated account name to "${next.trim()}"`);
-                                  await loadHealth(windowVal);
-                                } catch (err) {
-                                  setToast(
-                                    `Rename failed: ${err instanceof Error ? err.message : String(err)}`,
-                                  );
-                                }
-                              }}
-                            >
-                              {row.accountName ??
-                                (row.isPlatformAccount ? "Platform" : `${row.accountId.slice(0, 12)}…`)}
-                            </button>
-                          </td>
-                          <td className="mono" style={{ fontWeight: 600 }}>
-                            {row.zoneName}
-                          </td>
-                          <td className="mono">{formatNum(row.firewallRecords)}</td>
-                          <td className="mono">{formatNum(row.httpRecords)}</td>
-                          <td className="mono">{formatBytes(row.bytesRaw)}</td>
-                          <td>
-                            <span
-                              className={`pill ${
-                                row.hpkeHealth === "mismatch"
-                                  ? "pill-critical"
-                                  : row.hpkeHealth === "healthy"
-                                    ? "pill-healthy"
-                                    : "pill-neutral"
-                              }`}
-                            >
-                              {row.hpkeHealth === "mismatch"
-                                ? `FAIL (${row.decryptedFail})`
-                                : row.hpkeHealth === "healthy"
-                                  ? `OK (${row.decryptedOk})`
-                                  : "No Payloads"}
-                            </span>
-                          </td>
-                          <td className="mono">{formatNum(row.canaryHits)}</td>
-                          <td className="mono">
-                            {formatNum(row.incidentsTotal)}{" "}
-                            {row.incidentsWindow > 0 && (
-                              <span style={{ color: "var(--accent)" }}>
-                                (+{row.incidentsWindow})
-                              </span>
-                            )}
-                          </td>
-                          <td>
-                            <div>{formatLocalTime(row.lastSeenTs)}</div>
-                            <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                              {formatRelative(row.lastSeenTs)}
-                            </div>
                           </td>
                         </tr>
                       ))
@@ -1732,7 +1426,352 @@ export function App() {
               </div>
             </div>
           </section>
+
+          {/* Onboarded Accounts & Zones Matrix */}
+          <section className="section-grid">
+            <div className="card">
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">Onboarded Accounts &amp; Zones Matrix</h2>
+                  <div className="card-subtitle">
+                    Unified visibility across onboarded accounts pushing via{" "}
+                    <span className="mono">x-source-account-id</span> · Click any column header to
+                    sort, or click an Account pill to rename
+                  </div>
+                </div>
+                <span className="pill pill-info">
+                  {filteredSortedAccounts.length} / {data.accounts.length} Zone(s)
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 12,
+                  alignItems: "center",
+                }}
+              >
+                <select
+                  aria-label="Filter by account"
+                  value={acctFilterAccount}
+                  onChange={(e) => setAcctFilterAccount(e.target.value)}
+                  style={{
+                    background: "var(--surface-2, #0f172a)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="ALL">All Accounts ({acctOptions.length})</option>
+                  {acctOptions.map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by HPKE health"
+                  value={acctFilterHpke}
+                  onChange={(e) => setAcctFilterHpke(e.target.value)}
+                  style={{
+                    background: "var(--surface-2, #0f172a)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="ALL">All HPKE Status</option>
+                  <option value="healthy">HPKE OK</option>
+                  <option value="mismatch">HPKE FAIL</option>
+                  <option value="none">No Payloads</option>
+                </select>
+
+                <input
+                  type="search"
+                  placeholder="Filter account name, ID, or zone..."
+                  value={acctFilterSearch}
+                  onChange={(e) => setAcctFilterSearch(e.target.value)}
+                  style={{
+                    flex: "1 1 220px",
+                    background: "var(--surface-2, #0f172a)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: 12,
+                  }}
+                />
+
+                {(acctFilterAccount !== "ALL" ||
+                  acctFilterHpke !== "ALL" ||
+                  acctFilterSearch.trim() !== "") && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setAcctFilterAccount("ALL");
+                      setAcctFilterHpke("ALL");
+                      setAcctFilterSearch("");
+                    }}
+                  >
+                    Clear Filters
+                  </button>
+                )}
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      {(
+                        [
+                          ["account", "Account"],
+                          ["zone", "Zone"],
+                          ["fw", `FW Events (${data.window})`],
+                          ["http", `HTTP Events (${data.window})`],
+                          ["volume", `Volume (${data.window})`],
+                          ["hpke", "HPKE Decryption"],
+                          ["canaries", "Canaries"],
+                          ["incidents", "Incidents (Total)"],
+                          ["lastSeen", "Last Seen (Local)"],
+                        ] as Array<[AccountSortKey, string]>
+                      ).map(([key, label]) => {
+                        const active = acctSortKey === key;
+                        return (
+                          <th
+                            key={key}
+                            onClick={() => toggleAcctSort(key)}
+                            style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
+                            title={`Sort by ${label}`}
+                          >
+                            {label}{" "}
+                            <span style={{ opacity: active ? 1 : 0.35, fontSize: 10 }}>
+                              {active ? (acctSortDir === "asc" ? "▲" : "▼") : "⇅"}
+                            </span>
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredSortedAccounts.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} style={{ color: "var(--muted)" }}>
+                          {data.accounts.length === 0
+                            ? "No zones observed yet."
+                            : "No accounts or zones match the active filters."}
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredSortedAccounts.map((row) => (
+                        <tr key={`${row.accountId}-${row.zoneName}`}>
+                          <td>
+                            <button
+                              type="button"
+                              className={`pill ${row.isPlatformAccount ? "pill-neutral" : "pill-info"}`}
+                              style={{ cursor: "pointer", border: "none" }}
+                              title={
+                                row.accountNameSource === "cloudflare_api"
+                                  ? `${row.accountId} — Live-synced from Cloudflare API (rename in Cloudflare Dashboard)`
+                                  : `${row.accountId} — Click to edit friendly Account Name`
+                              }
+                              onClick={async () => {
+                                if (row.accountNameSource === "cloudflare_api") {
+                                  setToast(
+                                    `"${row.accountName}" is live-synced from Cloudflare API — rename it in the Cloudflare Dashboard and refresh.`,
+                                  );
+                                  return;
+                                }
+                                const current = row.accountName ?? "";
+                                const next = window.prompt(
+                                  `Set friendly Account Name for ${row.accountId}:`,
+                                  current,
+                                );
+                                if (!next || !next.trim() || next.trim() === current) return;
+                                try {
+                                  const res = await fetch("/api/ops/account-name", {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({
+                                      accountId: row.accountId,
+                                      accountName: next.trim(),
+                                    }),
+                                  });
+                                  const json = (await res.json()) as { ok?: boolean; error?: string };
+                                  if (!res.ok || !json.ok) {
+                                    throw new Error(json.error ?? `HTTP ${res.status}`);
+                                  }
+                                  setToast(`Updated account name to "${next.trim()}"`);
+                                  await loadHealth(windowVal);
+                                } catch (err) {
+                                  setToast(
+                                    `Rename failed: ${err instanceof Error ? err.message : String(err)}`,
+                                  );
+                                }
+                              }}
+                            >
+                              {row.accountName ??
+                                (row.isPlatformAccount ? "Platform" : `${row.accountId.slice(0, 12)}…`)}
+                            </button>
+                          </td>
+                          <td className="mono" style={{ fontWeight: 600 }}>
+                            {row.zoneName}
+                          </td>
+                          <td className="mono">{formatNum(row.firewallRecords)}</td>
+                          <td className="mono">{formatNum(row.httpRecords)}</td>
+                          <td className="mono">{formatBytes(row.bytesRaw)}</td>
+                          <td>
+                            <span
+                              className={`pill ${
+                                row.hpkeHealth === "mismatch"
+                                  ? "pill-critical"
+                                  : row.hpkeHealth === "healthy"
+                                    ? "pill-healthy"
+                                    : "pill-neutral"
+                              }`}
+                            >
+                              {row.hpkeHealth === "mismatch"
+                                ? `FAIL (${row.decryptedFail})`
+                                : row.hpkeHealth === "healthy"
+                                  ? `OK (${row.decryptedOk})`
+                                  : "No Payloads"}
+                            </span>
+                          </td>
+                          <td className="mono">{formatNum(row.canaryHits)}</td>
+                          <td className="mono">
+                            {formatNum(row.incidentsTotal)}{" "}
+                            {row.incidentsWindow > 0 && (
+                              <span style={{ color: "var(--accent)" }}>
+                                (+{row.incidentsWindow})
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <div>{formatLocalTime(row.lastSeenTs)}</div>
+                            <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                              {formatRelative(row.lastSeenTs)}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
         </>
+      )}
+
+      {showOnboardingModal && data && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Customer Onboarding Package (.zip)"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowOnboardingModal(false);
+          }}
+        >
+          <div className="modal-dialog card onboarding-card">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">Customer Onboarding Package (.zip)</h2>
+                <div className="card-subtitle">
+                  Standalone shell scripts (+x), Logpush manifests, Canary rulesets, and Terraform
+                  module to connect any external Cloudflare account to this analyzer.
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="pill pill-info">Zero Platform Credentials Shared</span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowOnboardingModal(false)}
+                  title="Close (Esc)"
+                >
+                  ✕ Close
+                </button>
+              </div>
+            </div>
+
+            <div className="onboarding-grid">
+              <div>
+                <div className="kv-row">
+                  <span>
+                    <strong style={{ color: "var(--muted)" }}>Ingest Gateway:</strong>{" "}
+                    <span className="mono">{data.platform.ingestUrl}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => copyText("Ingest URL", data.platform.ingestUrl)}
+                  >
+                    Copy
+                  </button>
+                </div>
+                <div className="kv-row">
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <strong style={{ color: "var(--muted)" }}>HPKE X25519 Public Key:</strong>{" "}
+                    <span className="mono">{data.platform.hpkePublicKey}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => copyText("HPKE Public Key", data.platform.hpkePublicKey)}
+                  >
+                    Copy
+                  </button>
+                </div>
+                <div className="card-subtitle">
+                  Bundle includes: <span className="mono">onboard.sh</span>,{" "}
+                  <span className="mono">verify.sh</span>, <span className="mono">offboard.sh</span>,{" "}
+                  <span className="mono">logpush/*.json</span>,{" "}
+                  <span className="mono">rulesets/*.json</span>,{" "}
+                  <span className="mono">terraform/*</span>, and <span className="mono">README.md</span>.
+                </div>
+              </div>
+
+              <div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={includeSecret}
+                    onChange={(e) => setIncludeSecret(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Pre-fill onboard.env with live INGEST_SECRET</strong>
+                    <br />
+                    <span style={{ color: "var(--muted)", fontSize: 11.5 }}>
+                      Checked by default for turnkey onboarding. Uncheck to download a secret-free
+                      template. Every download is audited in D1.
+                    </span>
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: "100%", justifyContent: "center", padding: "10px 14px" }}
+                  disabled={downloading}
+                  onClick={handleDownloadZip}
+                >
+                  {downloading
+                    ? "Building ZIP Archive..."
+                    : includeSecret
+                      ? "Download Onboarding Package (.zip — Ready to Run)"
+                      : "Download Onboarding Package (.zip — Template Only)"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
