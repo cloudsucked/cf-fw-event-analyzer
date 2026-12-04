@@ -5,15 +5,20 @@ import {
   type TriageEventItem,
   type TriageQueueMessage,
   chunkByJsonBytes,
+  chunkedDelete,
   parseHpkeKeyring,
   recordWorkerError,
+  resolveHotCacheDb,
   retryOnceOnTransient,
   timingSafeEqualStr,
+  writeAnalyticsPoint,
 } from "@firewall-analyzer/shared";
 import type { IngestEnv } from "./env";
 import {
   type CanaryRollupItem,
   type HotRayContextItem,
+  createOwaspUploadState,
+  flushDeferredOwaspTriageItems,
   transformFirewallBatch,
   transformHttpRequestsBatch,
 } from "./transform";
@@ -27,6 +32,7 @@ export const TRIAGE_MAX_BATCH_BYTES = 220_000; // Safely below Cloudflare Queues
 const INGEST_SLICE_MAX_RECORDS = 1_000;
 const INGEST_SLICE_MAX_BYTES = 2_500_000; // ~2.5 MB uncompressed per streaming slice to keep isolate RAM low
 const MAX_JSON_ARRAY_BYTES = 16_000_000; // Safety guard for non-NDJSON single JSON array bodies
+const MAX_NDJSON_LINE_BYTES = 2_000_000; // Prevent unbounded `carry` OOM on newline-less payloads
 
 const HOT_RAY_TTL_SECONDS = 3600; // 1 hour
 const HOT_CANARY_TTL_SECONDS = 6 * 3600; // 6 hours
@@ -308,6 +314,9 @@ async function streamRequestRecords<T>(
       if (start > 0) {
         carry = carry.slice(start);
       }
+      if (carry.length > MAX_NDJSON_LINE_BYTES) {
+        throw new Error(`NDJSON line exceeds ${MAX_NDJSON_LINE_BYTES} bytes without newline delimiter.`);
+      }
     }
   } finally {
     textReader.releaseLock();
@@ -449,8 +458,22 @@ async function upsertHotRayContexts(db: D1Database, items: HotRayContextItem[]):
       edge_response_status, origin_response_status, expires_at
     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
     ON CONFLICT(ray_id) DO UPDATE SET
+      dedup_key = COALESCE(excluded.dedup_key, hot_ray_context.dedup_key),
+      event_ts = MAX(hot_ray_context.event_ts, excluded.event_ts),
       bot_score = COALESCE(excluded.bot_score, hot_ray_context.bot_score),
+      bot_score_src = COALESCE(excluded.bot_score_src, hot_ray_context.bot_score_src),
+      bot_detection_ids_json = COALESCE(excluded.bot_detection_ids_json, hot_ray_context.bot_detection_ids_json),
+      bot_detection_tags_json = COALESCE(excluded.bot_detection_tags_json, hot_ray_context.bot_detection_tags_json),
+      bot_tags_json = COALESCE(excluded.bot_tags_json, hot_ray_context.bot_tags_json),
+      verified_bot_category = COALESCE(excluded.verified_bot_category, hot_ray_context.verified_bot_category),
+      ja3_hash = COALESCE(excluded.ja3_hash, hot_ray_context.ja3_hash),
       ja4 = COALESCE(excluded.ja4, hot_ray_context.ja4),
+      ja4_signals_json = COALESCE(excluded.ja4_signals_json, hot_ray_context.ja4_signals_json),
+      js_detection_passed = COALESCE(excluded.js_detection_passed, hot_ray_context.js_detection_passed),
+      mtls_status = COALESCE(excluded.mtls_status, hot_ray_context.mtls_status),
+      waf_attack_score = COALESCE(excluded.waf_attack_score, hot_ray_context.waf_attack_score),
+      edge_response_status = COALESCE(excluded.edge_response_status, hot_ray_context.edge_response_status),
+      origin_response_status = COALESCE(excluded.origin_response_status, hot_ray_context.origin_response_status),
       expires_at = excluded.expires_at
   `);
 
@@ -642,14 +665,21 @@ export function chunkQueueSendBatches(
 async function sendTriageQueueBatches(
   queue: Queue<TriageQueueMessage>,
   items: TriageEventItem[],
-): Promise<number> {
-  if (items.length === 0) return 0;
+): Promise<{ messageCount: number; retried: boolean; firstError?: unknown }> {
+  if (items.length === 0) return { messageCount: 0, retried: false };
   const packed = packTriageQueueMessages(items);
   const batches = chunkQueueSendBatches(packed);
+  let anyRetried = false;
+  let firstError: unknown;
   for (const batch of batches) {
-    await queue.sendBatch(batch);
+    // Retry each individual sub-batch so earlier already-delivered sub-batches are never duplicated
+    const res = await retryOnceOnTransient(() => queue.sendBatch(batch));
+    if (res.retried) {
+      anyRetried = true;
+      if (firstError === undefined) firstError = res.firstError;
+    }
   }
-  return packed.length;
+  return { messageCount: packed.length, retried: anyRetried, firstError };
 }
 
 interface IngestMetricAccum {
@@ -865,10 +895,14 @@ export default {
         url.searchParams.get("account_id")?.trim() ||
         env.DEFAULT_ACCOUNT_ID;
 
+      const hotCacheDb = resolveHotCacheDb(env);
+
       if (url.pathname === "/v1/firewall-events") {
         stage = "init_hpke_decryptor";
         const decryptor = await getDecryptor(env);
         const metricsByKey = new Map<string, IngestMetricAccum>();
+        const owaspState = createOwaspUploadState();
+        const decryptCache = new Map<string, string | null>();
 
         let totalStreamed = 0;
         let totalDecrypted = 0;
@@ -886,7 +920,10 @@ export default {
 
             stage = "hpke_transform";
             const { basinRows, canaryRollups, triageItems, decryptedCount, decryptFailedCount } =
-              await transformFirewallBatch(sliceRecords, accountIdHint, decryptor);
+              await transformFirewallBatch(sliceRecords, accountIdHint, decryptor, {
+                owaspState,
+                decryptCache,
+              });
 
             totalStreamed += basinRows.length;
             totalDecrypted += decryptedCount;
@@ -919,10 +956,10 @@ export default {
             // 2. Upsert D1 hot canary cache & fan out byte-bounded Managed WAF triage queue
             stage = "d1_and_triage_queue";
             const [, queueRes] = await Promise.all([
-              upsertCanaryRollups(env.OPS_DB, canaryRollups),
-              retryOnceOnTransient(() => sendTriageQueueBatches(env.TRIAGE_QUEUE, triageItems)),
+              upsertCanaryRollups(hotCacheDb, canaryRollups),
+              sendTriageQueueBatches(env.TRIAGE_QUEUE, triageItems),
             ]);
-            totalTriageMessages += queueRes.result;
+            totalTriageMessages += queueRes.messageCount;
             if (queueRes.retried && queueRes.firstError) {
               await recordWorkerError(env.OPS_DB, {
                 worker: "waf-analyzer-ingest",
@@ -939,6 +976,16 @@ export default {
             stage = "parse_firewall_body";
           },
         );
+
+        // Flush any deferred OWASP `action="score"` items whose RayID never saw terminal 949110
+        const deferredOwaspItems = flushDeferredOwaspTriageItems(owaspState);
+        if (deferredOwaspItems.length > 0) {
+          stage = "triage_queue_deferred_owasp";
+          totalTriageQueued += deferredOwaspItems.length;
+          accumulateFirewallMetrics(metricsByKey, [], deferredOwaspItems);
+          const deferredRes = await sendTriageQueueBatches(env.TRIAGE_QUEUE, deferredOwaspItems);
+          totalTriageMessages += deferredRes.messageCount;
+        }
 
         if (parseStats.isTestProbe) {
           return jsonResponse({
@@ -957,6 +1004,13 @@ export default {
           totalDecryptFailed,
           parseStats.malformedLines,
         );
+        for (const m of metrics) {
+          writeAnalyticsPoint(env.TELEMETRY_AE, {
+            indexes: [m.accountId],
+            blobs: ["ingest", m.dataset, m.accountId, m.zoneName],
+            doubles: [m.records, m.bytesRaw, m.triageQueued, m.canaryHits, m.decryptedOk, m.decryptedFail],
+          });
+        }
         await upsertIngestMetrics(env.OPS_DB, metrics);
 
         return jsonResponse({
@@ -1013,9 +1067,9 @@ export default {
               }
             }
 
-            // 2. Upsert deduplicated security-tagged RayIDs into D1
+            // 2. Upsert deduplicated security-tagged RayIDs into D1 (HOT_CACHE_DB or OPS_DB)
             stage = "d1_hot_ray_upsert";
-            await upsertHotRayContexts(env.OPS_DB, hotRayContexts);
+            await upsertHotRayContexts(hotCacheDb, hotRayContexts);
 
             stage = "parse_http_body";
           },
@@ -1038,6 +1092,13 @@ export default {
           0,
           parseStats.malformedLines,
         );
+        for (const m of metrics) {
+          writeAnalyticsPoint(env.TELEMETRY_AE, {
+            indexes: [m.accountId],
+            blobs: ["ingest", m.dataset, m.accountId, m.zoneName],
+            doubles: [m.records, m.bytesRaw, 0, 0, 0, 0],
+          });
+        }
         await upsertIngestMetrics(env.OPS_DB, metrics);
 
         return jsonResponse({
@@ -1064,31 +1125,70 @@ export default {
         metadata: { recordCount },
       });
       return jsonResponse(
-        { ok: false, stage, error: err instanceof Error ? err.message : String(err) },
+        {
+          ok: false,
+          stage,
+          error: "Internal ingest error",
+          ...(rayId ? { rayId } : {}),
+        },
         500,
       );
     }
   },
 
   /**
-   * Periodic D1 hot-window pruning (every 30m) keeping D1 well below the 10 GB per-DB cap.
+   * Periodic D1 hot-window pruning (every 30m) using chunked LIMIT deletes so large
+   * retention sweeps stay well below D1's 30s query limit and 10 GB per-DB cap.
    */
   async scheduled(_controller: ScheduledController, env: IngestEnv): Promise<void> {
     try {
       const nowSec = Math.floor(Date.now() / 1000);
       const fourteenDaysAgo = new Date(Date.now() - 14 * 86400 * 1000).toISOString().slice(0, 10);
-      await env.OPS_DB.batch([
-        env.OPS_DB.prepare("DELETE FROM hot_ray_context WHERE expires_at < ?1").bind(nowSec),
-        env.OPS_DB.prepare("DELETE FROM hot_canary_ips WHERE expires_at < ?1").bind(nowSec),
-        env.OPS_DB.prepare(
-          "DELETE FROM judge_evidence WHERE incident_id IN (SELECT incident_id FROM incidents WHERE expires_at < ?1)",
-        ).bind(nowSec),
-        env.OPS_DB.prepare("DELETE FROM incidents WHERE expires_at < ?1").bind(nowSec),
-        env.OPS_DB.prepare("DELETE FROM population_baseline WHERE window_day < ?1").bind(fourteenDaysAgo),
-        env.OPS_DB.prepare("DELETE FROM ingest_metrics_1m WHERE expires_at < ?1").bind(nowSec),
-        env.OPS_DB.prepare("DELETE FROM ai_metrics_1m WHERE expires_at < ?1").bind(nowSec),
-        env.OPS_DB.prepare("DELETE FROM worker_errors WHERE expires_at < ?1").bind(nowSec),
-      ]);
+      const hotCacheDb = resolveHotCacheDb(env);
+
+      // Prune high-churn hot-cache tables in bounded chunks of 2,000 rows
+      await chunkedDelete(
+        hotCacheDb,
+        "DELETE FROM hot_ray_context WHERE rowid IN (SELECT rowid FROM hot_ray_context WHERE expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
+      await chunkedDelete(
+        hotCacheDb,
+        "DELETE FROM hot_canary_ips WHERE rowid IN (SELECT rowid FROM hot_canary_ips WHERE expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
+
+      // Prune control-plane operational tables in bounded chunks
+      await chunkedDelete(
+        env.OPS_DB,
+        "DELETE FROM judge_evidence WHERE rowid IN (SELECT ge.rowid FROM judge_evidence ge JOIN incidents i ON i.incident_id = ge.incident_id WHERE i.expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
+      await chunkedDelete(
+        env.OPS_DB,
+        "DELETE FROM incidents WHERE rowid IN (SELECT rowid FROM incidents WHERE expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
+      await chunkedDelete(
+        env.OPS_DB,
+        "DELETE FROM population_baseline WHERE rowid IN (SELECT rowid FROM population_baseline WHERE window_day < ?1 LIMIT 2000)",
+        [fourteenDaysAgo],
+      );
+      await chunkedDelete(
+        env.OPS_DB,
+        "DELETE FROM ingest_metrics_1m WHERE rowid IN (SELECT rowid FROM ingest_metrics_1m WHERE expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
+      await chunkedDelete(
+        env.OPS_DB,
+        "DELETE FROM ai_metrics_1m WHERE rowid IN (SELECT rowid FROM ai_metrics_1m WHERE expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
+      await chunkedDelete(
+        env.OPS_DB,
+        "DELETE FROM worker_errors WHERE rowid IN (SELECT rowid FROM worker_errors WHERE expires_at < ?1 LIMIT 2000)",
+        [nowSec],
+      );
     } catch (err) {
       console.error("waf-analyzer-ingest scheduled prune failed:", err);
       await recordWorkerError(env.OPS_DB, {

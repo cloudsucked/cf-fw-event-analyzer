@@ -9,21 +9,48 @@ import worker, {
   chunkQueueSendBatches,
   packTriageQueueMessages,
 } from "../src/index";
+import {
+  createOwaspUploadState,
+  flushDeferredOwaspTriageItems,
+  transformFirewallBatch,
+  transformHttpRequestsBatch,
+} from "../src/transform";
+import {
+  HpkeDecryptor,
+  OWASP_INBOUND_ANOMALY_RULE_ID,
+  parseHpkeKeyring,
+} from "@firewall-analyzer/shared";
 import type { IngestEnv } from "../src/env";
 
 const OFFICIAL_PRIV_KEY = "uBS5eBttHrqkdY41kbZPdvYnNz8Vj0TvKIUpjB1y/GA=";
 const OFFICIAL_ENCRYPTED =
   "AzTY6FHajXYXuDMUte82wrd+1n5CEHPoydYiyd3FMg5IEQAAAAAAAAA0lOhGXBclw8pWU5jbbYuepSIJN5JohTtZekLliJBlVWk=";
 
-function createMockEnv() {
+function createMockEnv(opts?: { withHotCacheDb?: boolean }) {
   const firewallSent: Record<string, unknown>[] = [];
   const httpSent: Record<string, unknown>[] = [];
   const d1Batches: unknown[][] = [];
+  const d1Runs: Array<{ sql: string; args: unknown[] }> = [];
+  const hotCacheRuns: Array<{ sql: string; args: unknown[] }> = [];
   const queueBatches: unknown[][] = [];
 
-  const mockStmt = {
-    bind: vi.fn((...args: unknown[]) => ({ args })),
-  };
+  const makeMockDb = (runsLog: Array<{ sql: string; args: unknown[] }>) =>
+    ({
+      prepare: vi.fn((sql: string) => ({
+        bind: vi.fn((...args: unknown[]) => ({
+          sql,
+          args,
+          run: vi.fn(async () => {
+            runsLog.push({ sql, args });
+            return { meta: { changes: 5 } };
+          }),
+        })),
+      })),
+      batch: vi.fn(async (stmts: unknown[]) => {
+        d1Batches.push(stmts);
+        return [];
+      }),
+    }) as unknown as D1Database;
 
   const env: IngestEnv = {
     FIREWALL_STREAM: {
@@ -36,13 +63,8 @@ function createMockEnv() {
         httpSent.push(...rows);
       }),
     },
-    OPS_DB: {
-      prepare: vi.fn(() => mockStmt),
-      batch: vi.fn(async (stmts: unknown[]) => {
-        d1Batches.push(stmts);
-        return [];
-      }),
-    } as unknown as D1Database,
+    OPS_DB: makeMockDb(d1Runs),
+    ...(opts?.withHotCacheDb ? { HOT_CACHE_DB: makeMockDb(hotCacheRuns) } : {}),
     TRIAGE_QUEUE: {
       sendBatch: vi.fn(async (msgs: unknown[]) => {
         queueBatches.push(msgs);
@@ -62,7 +84,7 @@ function createMockEnv() {
     DEFAULT_ACCOUNT_ID: "11111111111111111111111111111111",
   };
 
-  return { env, firewallSent, httpSent, d1Batches, queueBatches };
+  return { env, firewallSent, httpSent, d1Batches, d1Runs, hotCacheRuns, queueBatches };
 }
 
 describe("waf-analyzer-ingest worker", () => {
@@ -547,10 +569,144 @@ describe("waf-analyzer-ingest worker", () => {
     expect(giantPacked[0].request.body.events[0].matched_data_decrypted).toContain("...[truncated]");
   });
 
-  it("prunes expired D1 rows on scheduled trigger", async () => {
-    const { env, d1Batches } = createMockEnv();
+  it("prunes expired D1 rows in bounded chunks on scheduled trigger (routing hot tables to HOT_CACHE_DB when bound)", async () => {
+    const { env, d1Runs, hotCacheRuns } = createMockEnv({ withHotCacheDb: true });
     await worker.scheduled({} as ScheduledController, env);
-    expect(d1Batches).toHaveLength(1);
-    expect(d1Batches[0]).toHaveLength(8);
+
+    // 2 hot-cache tables routed to HOT_CACHE_DB, 6 operational tables routed to OPS_DB
+    expect(hotCacheRuns).toHaveLength(2);
+    expect(hotCacheRuns.every((r) => r.sql.includes("LIMIT 2000"))).toBe(true);
+    expect(hotCacheRuns.map((r) => r.sql).join("\n")).toContain("hot_ray_context");
+    expect(hotCacheRuns.map((r) => r.sql).join("\n")).toContain("hot_canary_ips");
+
+    expect(d1Runs).toHaveLength(6);
+    expect(d1Runs.every((r) => r.sql.includes("LIMIT 2000"))).toBe(true);
+    const opsSqlJoined = d1Runs.map((r) => r.sql).join("\n");
+    expect(opsSqlJoined).toContain("incidents");
+    expect(opsSqlJoined).toContain("judge_evidence");
+  });
+
+  it("folds OWASP action='score' rows across separate streaming slices into terminal 949110 triage items", async () => {
+    const owaspState = createOwaspUploadState();
+
+    // Slice 1 contains only the constituent OWASP scoring rules for ray-cross-1
+    const slice1 = await transformFirewallBatch(
+      [
+        {
+          RayID: "ray-cross-1",
+          Datetime: "2026-11-28T12:00:00Z",
+          Action: "score",
+          Source: "firewallManaged",
+          RuleID: "rule-942100",
+          Description: "942100: SQL Injection Attack Detected via libinjection",
+          ClientIP: "198.51.100.77",
+          ClientRequestPath: "/api/orders",
+          ZoneName: "shop.example.com",
+          Metadata: { ruleset_version: "1", score_increment: "5", paranoia_level: "1" },
+        },
+        {
+          RayID: "ray-cross-1",
+          Datetime: "2026-11-28T12:00:00Z",
+          Action: "score",
+          Source: "firewallManaged",
+          RuleID: "rule-942330",
+          Description: "942330: PL3 SQLi rule",
+          ClientIP: "198.51.100.77",
+          ClientRequestPath: "/api/orders",
+          ZoneName: "shop.example.com",
+          Metadata: { score_increment: "20", paranoia_level: "3" },
+        },
+      ],
+      "acct-1",
+      null,
+      { owaspState },
+    );
+    expect(slice1.triageItems).toHaveLength(0);
+
+    // Slice 2 contains the terminal 949110 Inbound Anomaly Score Exceeded event for the same RayID
+    const slice2 = await transformFirewallBatch(
+      [
+        {
+          RayID: "ray-cross-1",
+          Datetime: "2026-11-28T12:00:00Z",
+          Action: "block",
+          Source: "firewallManaged",
+          RuleID: OWASP_INBOUND_ANOMALY_RULE_ID,
+          Description: "949110: Inbound Anomaly Score Exceeded",
+          ClientIP: "198.51.100.77",
+          ClientRequestPath: "/api/orders",
+          ZoneName: "shop.example.com",
+          Metadata: { score_total: "25", score_threshold: "25" },
+        },
+      ],
+      "acct-1",
+      null,
+      { owaspState },
+    );
+    // Slice 2 emits the terminal 949110 triage item with slice 1's OWASP sub-rules folded in
+    expect(slice2.triageItems).toHaveLength(1);
+    expect(slice2.triageItems[0].owasp_score).toBe(25);
+    expect(slice2.triageItems[0].owasp_threshold).toBe(25);
+    expect(slice2.triageItems[0].owasp_subrules).toHaveLength(2);
+    expect(slice2.triageItems[0].owasp_subrules?.map((r) => r.rule_id).sort()).toEqual([
+      "rule-942100",
+      "rule-942330",
+    ]);
+
+    // End-of-upload flush must NOT re-emit the folded score sub-rules as duplicates
+    const flushed = flushDeferredOwaspTriageItems(owaspState);
+    expect(flushed).toHaveLength(0);
+  });
+
+  it("deduplicates identical HPKE ciphertexts within an upload and keys Managed-WAF hot_ray_context by exact ray_id", async () => {
+    const decryptor = new HpkeDecryptor(parseHpkeKeyring(OFFICIAL_PRIV_KEY));
+    const decryptSpy = vi.spyOn(decryptor, "decrypt");
+    const decryptCache = new Map<string, string | null>();
+
+    // 5 identical encrypted payloads in one batch should only invoke HPKE crypto once
+    const rawEvents = Array.from({ length: 5 }, (_, i) => ({
+      RayID: `ray-dup-${i}`,
+      Datetime: "2026-11-28T12:00:00Z",
+      Action: "block",
+      Source: "firewallManaged",
+      RuleID: "rule-sqli",
+      ClientIP: "198.51.100.20",
+      ClientRequestPath: "/search",
+      ZoneName: "app.example.com",
+      Metadata: { encrypted_matched_data: OFFICIAL_ENCRYPTED },
+    }));
+
+    const fw = await transformFirewallBatch(rawEvents, "acct-1", decryptor, { decryptCache });
+    expect(fw.decryptedCount).toBe(5);
+    expect(decryptSpy).toHaveBeenCalledTimes(1);
+
+    // Managed WAF http_requests preserve distinct ray_id rows even when sharing (account, zone, rule, ip)
+    const http = transformHttpRequestsBatch(
+      [
+        {
+          RayID: "ray-waf-a",
+          EdgeStartTimestamp: "2026-11-28T12:00:01Z",
+          ClientIP: "198.51.100.20",
+          ZoneName: "app.example.com",
+          SecurityRuleID: "rule-sqli",
+          SecurityAction: "block",
+          SecuritySources: ["firewallManaged"],
+          BotScore: 5,
+        },
+        {
+          RayID: "ray-waf-b",
+          EdgeStartTimestamp: "2026-11-28T12:00:02Z",
+          ClientIP: "198.51.100.20",
+          ZoneName: "app.example.com",
+          SecurityRuleID: "rule-sqli",
+          SecurityAction: "block",
+          SecuritySources: ["firewallManaged"],
+          BotScore: 90,
+        },
+      ],
+      "acct-1",
+    );
+    expect(http.hotRayContexts).toHaveLength(2);
+    expect(http.hotRayContexts.map((r) => r.ray_id).sort()).toEqual(["ray-waf-a", "ray-waf-b"]);
   });
 });

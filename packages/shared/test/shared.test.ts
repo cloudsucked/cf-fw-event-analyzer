@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CF_MANAGED_RULESET_ID,
@@ -6,17 +7,21 @@ import {
   OWASP_CRS_RULESET_ID,
   OWASP_INBOUND_ANOMALY_RULE_ID,
   chunkByJsonBytes,
+  chunkedDelete,
   computeOwaspBreakdown,
+  d1ReadSession,
   encryptMatchedDataV3,
   extractMatchedLocations,
   normalizePathTemplate,
   parseCanaryRef,
   parseHpkeKeyring,
+  resolveHotCacheDb,
   resolveManagedRulesetName,
   timingSafeEqualStr,
   toEventDate,
   toIsoTimestamp,
 } from "../src/index";
+import { loadDeploymentManifest, stripYamlComment } from "../../../deployments/load-manifest.mjs";
 
 describe("@firewall-analyzer/shared HPKE matched-payload decryption", () => {
   it("decrypts Cloudflare's official matched-data-cli v3 test vector verbatim", async () => {
@@ -151,5 +156,75 @@ describe("@firewall-analyzer/shared normalization & chunking", () => {
     // Additive cumulative paranoia levels: PL1=10, PL2=18, PL3=23, PL4=26
     expect(bd.cumulative).toEqual({ pl1: 10, pl2: 18, pl3: 23, pl4: 26 });
     expect(bd.matched_rules).toHaveLength(6);
+  });
+});
+
+describe("@firewall-analyzer/shared D1 helpers & deployment manifest loader", () => {
+  it("uses withSession('first-unconstrained') when available and falls back otherwise", () => {
+    const replicaSession = { prepare: () => null, batch: async () => [] };
+    let receivedConstraint: string | undefined;
+    const dbWithReplica = {
+      prepare: () => null,
+      batch: async () => [],
+      withSession(c?: string) {
+        receivedConstraint = c;
+        return replicaSession;
+      },
+    };
+    expect(d1ReadSession(dbWithReplica)).toBe(replicaSession);
+    expect(receivedConstraint).toBe("first-unconstrained");
+
+    const plainDb = { prepare: () => null, batch: async () => [] };
+    expect(d1ReadSession(plainDb)).toBe(plainDb);
+  });
+
+  it("resolves HOT_CACHE_DB when bound and falls back to OPS_DB", () => {
+    const ops = { id: "ops" };
+    const hot = { id: "hot" };
+    expect(resolveHotCacheDb({ OPS_DB: ops })).toBe(ops);
+    expect(resolveHotCacheDb({ OPS_DB: ops, HOT_CACHE_DB: hot })).toBe(hot);
+  });
+
+  it("chunkedDelete loops until changes < chunkSize or maxChunks reached", async () => {
+    const deletedSeq = [2000, 2000, 350];
+    let calls = 0;
+    const mockDb = {
+      prepare: () => ({
+        bind: () => ({
+          run: async () => ({ meta: { changes: deletedSeq[calls++] ?? 0 } }),
+        }),
+      }),
+    };
+    const total = await chunkedDelete(mockDb, "DELETE FROM t WHERE rowid IN (SELECT rowid FROM t LIMIT 2000)", [1], 2000, 10);
+    expect(total).toBe(4350);
+    expect(calls).toBe(3);
+  });
+
+  it("strips YAML comments only outside quotes and validates deployment manifests", () => {
+    expect(stripYamlComment('  key: "value # not a comment" # trailing comment')).toBe(
+      '  key: "value # not a comment"',
+    );
+    expect(stripYamlComment("  key: 'single # kept' # strip me")).toBe("  key: 'single # kept'");
+    expect(stripYamlComment("  plain: abc # comment")).toBe("  plain: abc");
+
+    // Example manifest parses cleanly in non-strict mode with scaling defaults
+    const orgManifestPath = path.resolve(__dirname, "../../../deployments/organization.example.yaml");
+    const org = loadDeploymentManifest({
+      manifestPath: orgManifestPath,
+      strict: false,
+    });
+    expect(org.env).toBe("org-prod");
+    expect(org.workflowConcurrencyLimit).toBeGreaterThan(0);
+    expect(org.queueMaxConcurrency).toBeGreaterThan(0);
+    expect(org.workerCpuMs).toBeGreaterThanOrEqual(30000);
+    expect(org.maxWorkflowsPerBatch).toBeGreaterThan(0);
+
+    // Strict mode rejects unreplaced placeholders in example manifests
+    expect(() =>
+      loadDeploymentManifest({
+        manifestPath: orgManifestPath,
+        strict: true,
+      }),
+    ).toThrow(/unreplaced placeholder/i);
   });
 });

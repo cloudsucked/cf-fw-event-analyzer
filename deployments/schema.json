@@ -13,7 +13,30 @@
     },
     "central_account": {
       "type": "object",
-      "required": ["account_id", "zone_id", "base_domain", "ingest_host", "dashboard_host", "r2_bucket", "d1_database_name"],
+      "required": [
+        "account_id",
+        "zone_id",
+        "base_domain",
+        "ingest_host",
+        "dashboard_host",
+        "admin_host",
+        "calculator_host",
+        "r2_bucket",
+        "d1_database_id",
+        "d1_database_name",
+        "triage_queue_name",
+        "triage_dlq_name",
+        "secrets_store_id",
+        "firewall_stream_id",
+        "http_stream_id",
+        "verdicts_stream_id",
+        "incident_workflow_name",
+        "cve_workflow_name",
+        "access_team_domain",
+        "dashboard_access_aud",
+        "admin_access_aud",
+        "hpke_public_key"
+      ],
       "additionalProperties": false,
       "properties": {
         "account_id": { "type": "string", "minLength": 16 },
@@ -21,14 +44,43 @@
         "base_domain": { "type": "string" },
         "ingest_host": { "type": "string" },
         "dashboard_host": { "type": "string" },
+        "admin_host": { "type": "string" },
+        "calculator_host": { "type": "string" },
         "r2_bucket": { "type": "string" },
         "basin_namespace": { "type": "string", "default": "waf" },
+        "d1_database_id": { "type": "string" },
         "d1_database_name": { "type": "string" },
+        "hot_cache_d1_database_id": { "type": "string" },
+        "hot_cache_d1_database_name": { "type": "string" },
+        "admin_cache_kv_id": { "type": "string" },
+        "analytics_engine_dataset": { "type": "string" },
+        "allowed_email_domain": { "type": "string" },
         "triage_queue_name": { "type": "string", "default": "waf-triage-queue" },
+        "triage_dlq_name": { "type": "string", "default": "waf-triage-dlq" },
+        "secrets_store_id": { "type": "string" },
+        "firewall_stream_id": { "type": "string" },
+        "http_stream_id": { "type": "string" },
+        "verdicts_stream_id": { "type": "string" },
+        "incident_workflow_name": { "type": "string", "default": "waf-incident-judgement" },
+        "cve_workflow_name": { "type": "string", "default": "waf-cve-feed-sync" },
+        "access_team_domain": { "type": "string" },
+        "dashboard_access_aud": { "type": "string" },
+        "admin_access_aud": { "type": "string" },
+        "hpke_public_key": { "type": "string" },
         "access_policy_emails": {
           "type": "array",
           "items": { "type": "string" }
         }
+      }
+    },
+    "scaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workflow_concurrency_limit": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 25 },
+        "queue_max_concurrency": { "type": "integer", "minimum": 1, "maximum": 250, "default": 10 },
+        "worker_cpu_ms": { "type": "integer", "minimum": 10000, "maximum": 300000, "default": 120000 },
+        "max_workflows_per_batch": { "type": "integer", "minimum": 10, "maximum": 500, "default": 100 }
       }
     },
     "features": {
@@ -57,7 +109,7 @@
         "iceberg_retention_days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30 },
         "basin_roll_interval_seconds": { "type": "integer", "minimum": 60, "maximum": 300, "default": 60 },
         "workflow_retention": { "type": "string", "default": "24 hours" },
-        "cve_sync_cron": { "type": "string", "default": "0 */2 * * *" }
+        "cve_sync_cron": { "type": "string", "default": "0 */4 * * *" }
       }
     },
     "judges": {
@@ -76,6 +128,7 @@
             "cve_intel": { "type": "boolean" },
             "population_baseline": { "type": "boolean" },
             "workers_ai": { "type": "boolean" },
+            "org_domain": { "type": "boolean" },
             "customer_domain": { "type": "boolean" }
           }
         },

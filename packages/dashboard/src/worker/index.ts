@@ -3,7 +3,9 @@ import {
   OWASP_CRS_RULESET_ID,
   type OwaspParanoiaBreakdown,
   type VerdictLabel,
+  d1ReadSession,
   recordWorkerError,
+  resolveHotCacheDb,
   retryOnceOnTransient,
 } from "@firewall-analyzer/shared";
 import { extractAccessJwt, verifyAccessJwt, type VerifiedAccessIdentity } from "./access-auth";
@@ -51,29 +53,33 @@ async function recordAudit(
     .run();
 }
 
+function verdictPolarity(verdict: unknown): "tp" | "fp" | "neutral" {
+  const v = String(verdict ?? "");
+  if (v === "TRUE_POSITIVE" || v === "LIKELY_TP") return "tp";
+  if (v === "FALSE_POSITIVE" || v === "LIKELY_FP") return "fp";
+  return "neutral";
+}
+
 /**
- * Updates non-expiring `rule_override_stats` (global, zone, and path scopes) so analyst
- * FP/TP feedback permanently feeds the empirical-Bayes prior even after 7d incident pruning.
+ * Updates non-expiring `rule_override_stats` (global, zone, and path scopes) idempotently so
+ * analyst FP/TP feedback feeds the empirical-Bayes prior without double-counting repeated
+ * confirmations or polarity flips (TP <-> FP).
  */
-async function recordPersistentOverrideStats(
+export async function recordPersistentOverrideStats(
   db: D1Database,
   rows: Array<Record<string, unknown>>,
   newVerdict: VerdictLabel,
   nowIso: string,
 ): Promise<void> {
-  const isTp = newVerdict === "TRUE_POSITIVE" || newVerdict === "LIKELY_TP";
-  const isFp = newVerdict === "FALSE_POSITIVE" || newVerdict === "LIKELY_FP";
-  if (!isTp && !isFp) return;
+  const nextPolarity = verdictPolarity(newVerdict);
 
-  const tpInc = isTp ? 1 : 0;
-  const fpInc = isFp ? 1 : 0;
   const stmt = db.prepare(`
     INSERT INTO rule_override_stats (
       scope_key, scope_type, zone_name, rule_id, path_template, tp_count, fp_count, updated_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    ) VALUES (?1, ?2, ?3, ?4, ?5, MAX(0, ?6), MAX(0, ?7), ?8)
     ON CONFLICT(scope_key) DO UPDATE SET
-      tp_count = rule_override_stats.tp_count + excluded.tp_count,
-      fp_count = rule_override_stats.fp_count + excluded.fp_count,
+      tp_count = MAX(0, rule_override_stats.tp_count + ?6),
+      fp_count = MAX(0, rule_override_stats.fp_count + ?7),
       updated_at = excluded.updated_at
   `);
 
@@ -84,12 +90,22 @@ async function recordPersistentOverrideStats(
     const pathTemplate = String(row.path_template ?? "/");
     if (!ruleId) continue;
 
+    const wasAnalystOverride = String(row.decision_source ?? "") === "analyst_override";
+    const prevPolarity = wasAnalystOverride ? verdictPolarity(row.verdict) : "neutral";
+    if (prevPolarity === nextPolarity) continue;
+
+    const tpDelta = (nextPolarity === "tp" ? 1 : 0) - (prevPolarity === "tp" ? 1 : 0);
+    const fpDelta = (nextPolarity === "fp" ? 1 : 0) - (prevPolarity === "fp" ? 1 : 0);
+    if (tpDelta === 0 && fpDelta === 0) continue;
+
     batch.push(
-      stmt.bind(`global|${ruleId}`, "global", null, ruleId, null, tpInc, fpInc, nowIso),
-      stmt.bind(`zone|${zone}|${ruleId}`, "zone", zone, ruleId, null, tpInc, fpInc, nowIso),
-      stmt.bind(`path|${zone}|${ruleId}|${pathTemplate}`, "path", zone, ruleId, pathTemplate, tpInc, fpInc, nowIso),
+      stmt.bind(`global|${ruleId}`, "global", null, ruleId, null, tpDelta, fpDelta, nowIso),
+      stmt.bind(`zone|${zone}|${ruleId}`, "zone", zone, ruleId, null, tpDelta, fpDelta, nowIso),
+      stmt.bind(`path|${zone}|${ruleId}|${pathTemplate}`, "path", zone, ruleId, pathTemplate, tpDelta, fpDelta, nowIso),
     );
   }
+
+  if (batch.length === 0) return;
 
   try {
     for (let i = 0; i < batch.length; i += 50) {
@@ -154,6 +170,9 @@ export async function handleApiRequest(
   const path = url.pathname;
   const method = request.method;
 
+  const opsRead = d1ReadSession(env.OPS_DB);
+  const hotRead = d1ReadSession(resolveHotCacheDb(env));
+
   // GET /api/me
   if (method === "GET" && path === "/api/me") {
     return json({
@@ -174,30 +193,40 @@ export async function handleApiRequest(
     const nowSec = Math.floor(Date.now() / 1000);
     const [verdictCounts, exposureCounts, zoneBreakdown, canaryCount, cveCount, recentAudit] =
       await Promise.all([
-        env.OPS_DB.prepare(
-          `SELECT COALESCE(verdict, 'PENDING') AS verdict, COUNT(*) AS cnt, COALESCE(SUM(event_count), 0) AS events
-           FROM incidents GROUP BY COALESCE(verdict, 'PENDING')`,
-        ).all<{ verdict: string; cnt: number; events: number }>(),
-        env.OPS_DB.prepare(
-          `SELECT COALESCE(exposure_risk, 'none') AS risk, COUNT(*) AS cnt
-           FROM incidents WHERE exposure_risk IN ('critical', 'high') GROUP BY exposure_risk`,
-        ).all<{ risk: string; cnt: number }>(),
-        env.OPS_DB.prepare(
-          `SELECT zone_name, COUNT(*) AS incidents, COALESCE(SUM(event_count), 0) AS events,
-                  SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp_count,
-                  SUM(CASE WHEN verdict = 'NEEDS_REVIEW' OR status = 'pending' THEN 1 ELSE 0 END) AS review_count
-           FROM incidents GROUP BY zone_name ORDER BY incidents DESC LIMIT 20`,
-        ).all(),
-        env.OPS_DB.prepare(
-          `SELECT COUNT(DISTINCT client_ip) AS active_ips, COALESCE(SUM(hit_count), 0) AS total_hits
-           FROM hot_canary_ips WHERE expires_at >= ?1`,
-        )
+        opsRead
+          .prepare(
+            `SELECT COALESCE(verdict, 'PENDING') AS verdict, COUNT(*) AS cnt, COALESCE(SUM(event_count), 0) AS events
+             FROM incidents GROUP BY COALESCE(verdict, 'PENDING')`,
+          )
+          .all<{ verdict: string; cnt: number; events: number }>(),
+        opsRead
+          .prepare(
+            `SELECT COALESCE(exposure_risk, 'none') AS risk, COUNT(*) AS cnt
+             FROM incidents WHERE exposure_risk IN ('critical', 'high') GROUP BY exposure_risk`,
+          )
+          .all<{ risk: string; cnt: number }>(),
+        opsRead
+          .prepare(
+            `SELECT zone_name, COUNT(*) AS incidents, COALESCE(SUM(event_count), 0) AS events,
+                    SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp_count,
+                    SUM(CASE WHEN verdict = 'NEEDS_REVIEW' OR status = 'pending' THEN 1 ELSE 0 END) AS review_count
+             FROM incidents GROUP BY zone_name ORDER BY incidents DESC LIMIT 20`,
+          )
+          .all(),
+        hotRead
+          .prepare(
+            `SELECT COUNT(DISTINCT client_ip) AS active_ips, COALESCE(SUM(hit_count), 0) AS total_hits
+             FROM hot_canary_ips WHERE expires_at >= ?1`,
+          )
           .bind(nowSec)
           .first<{ active_ips: number; total_hits: number }>(),
-        env.OPS_DB.prepare(
-          `SELECT COUNT(*) AS total_cves, COALESCE(SUM(kev_flag), 0) AS kev_cves FROM cve_intel`,
-        ).first<{ total_cves: number; kev_cves: number }>(),
-        env.OPS_DB.prepare(
+        opsRead
+          .prepare(
+            `SELECT COUNT(*) AS total_cves, COALESCE(SUM(kev_flag), 0) AS kev_cves FROM cve_intel`,
+          )
+          .first<{ total_cves: number; kev_cves: number }>(),
+        opsRead
+          .prepare(
           `SELECT analyst_email, action, target_id, details_json, created_at
            FROM analyst_audit_log ORDER BY id DESC LIMIT 12`,
         ).all(),
@@ -242,6 +271,8 @@ export async function handleApiRequest(
     const search = url.searchParams.get("search")?.trim();
     const rawLimit = Number(url.searchParams.get("limit") ?? 300);
     const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 300;
+    const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
 
     const where: string[] = [];
     const params: unknown[] = [];
@@ -267,36 +298,57 @@ export async function handleApiRequest(
       );
     }
 
-    params.push(limit);
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-    const res = await env.OPS_DB.prepare(
-      `SELECT i.incident_id, i.account_id, ad.account_name AS account_name, i.zone_name, i.rule_id,
-              COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
-              COALESCE(i.ruleset_name, c.ruleset_name) AS ruleset_name,
-              i.rule_description, i.action, i.source, i.path_template, i.sample_path,
-              i.sample_method, i.sample_ray_id, i.client_ip, i.client_asn, i.client_country,
-              i.user_agent, i.waf_attack_score, i.owasp_score_total, i.owasp_breakdown_json,
-              (i.matched_data_decrypted IS NOT NULL) AS has_payload,
-              i.event_count, i.status, i.verdict, i.decision_source, i.tp_probability,
-              i.confidence, i.conflict_kappa, i.prior_l0, i.exposure_risk,
-              i.analyst_email, i.override_reason, i.first_seen_ts, i.last_seen_ts, i.decided_at
-       FROM incidents i
-       LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
-       LEFT JOIN account_directory ad ON ad.account_id = i.account_id
-       ${whereSql}
-       ORDER BY i.last_seen_ts DESC
-       LIMIT ?${params.length}`,
-    )
-      .bind(...params)
-      .all<CollapsibleIncidentRow>();
+    const filterParams = [...params];
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
+
+    const [res, countRow] = await Promise.all([
+      opsRead
+        .prepare(
+          `SELECT i.incident_id, i.account_id, ad.account_name AS account_name, i.zone_name, i.rule_id,
+                  COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
+                  COALESCE(i.ruleset_name, c.ruleset_name) AS ruleset_name,
+                  i.rule_description, i.action, i.source, i.path_template, i.sample_path,
+                  i.sample_method, i.sample_ray_id, i.client_ip, i.client_asn, i.client_country,
+                  i.user_agent, i.waf_attack_score, i.owasp_score_total, i.owasp_breakdown_json,
+                  (i.matched_data_decrypted IS NOT NULL) AS has_payload,
+                  i.event_count, i.status, i.verdict, i.decision_source, i.tp_probability,
+                  i.confidence, i.conflict_kappa, i.prior_l0, i.exposure_risk,
+                  i.analyst_email, i.override_reason, i.first_seen_ts, i.last_seen_ts, i.decided_at
+           FROM incidents i
+           LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
+           LEFT JOIN account_directory ad ON ad.account_id = i.account_id
+           ${whereSql}
+           ORDER BY i.last_seen_ts DESC
+           LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`,
+        )
+        .bind(...filterParams, limit, offset)
+        .all<CollapsibleIncidentRow>(),
+      opsRead
+        .prepare(
+          `SELECT COUNT(*) AS total
+           FROM incidents i
+           LEFT JOIN account_directory ad ON ad.account_id = i.account_id
+           ${whereSql}`,
+        )
+        .bind(...filterParams)
+        .first<{ total: number }>()
+        .catch(() => null),
+    ]);
 
     const incidents = res.results ?? [];
+    const totalMatching = Number(countRow?.total ?? incidents.length);
     const campaigns = collapseIncidentRows(incidents);
     return json({
       ok: true,
       incidents,
       campaigns,
       totalRawIncidents: incidents.length,
+      totalMatching,
+      limit,
+      offset,
+      truncated: offset + incidents.length < totalMatching,
       totalCampaigns: campaigns.length,
     });
   }
@@ -428,15 +480,16 @@ export async function handleApiRequest(
     const subAction = incMatch[2];
 
     if (method === "GET" && !subAction) {
-      const incident = await env.OPS_DB.prepare(
-        `SELECT i.*, ad.account_name AS account_name,
-                COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
-                COALESCE(i.ruleset_name, c.ruleset_name) AS ruleset_name
-         FROM incidents i
-         LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
-         LEFT JOIN account_directory ad ON ad.account_id = i.account_id
-         WHERE i.incident_id = ?1`,
-      )
+      const incident = await opsRead
+        .prepare(
+          `SELECT i.*, ad.account_name AS account_name,
+                  COALESCE(i.ruleset_id, c.ruleset_id) AS ruleset_id,
+                  COALESCE(i.ruleset_name, c.ruleset_name) AS ruleset_name
+           FROM incidents i
+           LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
+           LEFT JOIN account_directory ad ON ad.account_id = i.account_id
+           WHERE i.incident_id = ?1`,
+        )
         .bind(incidentId)
         .first<Record<string, unknown>>();
       if (!incident) return json({ ok: false, error: "Incident not found" }, 404);
@@ -445,43 +498,47 @@ export async function handleApiRequest(
       const dedupKey = `${incident.account_id}|${incident.zone_name}|${incident.rule_id}|${incident.client_ip}`;
 
       const [evidenceRes, rayByRay, rayByDedup, canariesRes, auditRes, collisionStats] = await Promise.all([
-        env.OPS_DB.prepare(
-          `SELECT judge_group, judge_name, llr, confidence, rationale, evidence_json, created_at
-           FROM judge_evidence WHERE incident_id = ?1 ORDER BY id ASC`,
-        )
+        opsRead
+          .prepare(
+            `SELECT judge_group, judge_name, llr, confidence, rationale, evidence_json, created_at
+             FROM judge_evidence WHERE incident_id = ?1 ORDER BY id ASC`,
+          )
           .bind(incidentId)
           .all(),
-        env.OPS_DB.prepare("SELECT * FROM hot_ray_context WHERE ray_id = ?1 LIMIT 1")
+        hotRead
+          .prepare("SELECT * FROM hot_ray_context WHERE ray_id = ?1 LIMIT 1")
           .bind(incident.sample_ray_id)
           .first(),
-        env.OPS_DB.prepare(
-          "SELECT * FROM hot_ray_context WHERE dedup_key = ?1 ORDER BY event_ts DESC LIMIT 1",
-        )
+        hotRead
+          .prepare("SELECT * FROM hot_ray_context WHERE dedup_key = ?1 ORDER BY event_ts DESC LIMIT 1")
           .bind(dedupKey)
           .first(),
-        env.OPS_DB.prepare(
-          `SELECT canary_category, max_severity, hit_count, zones_json, last_rule_ref, last_seen_ts
-           FROM hot_canary_ips WHERE client_ip = ?1 AND expires_at >= ?2 ORDER BY hit_count DESC`,
-        )
+        hotRead
+          .prepare(
+            `SELECT canary_category, max_severity, hit_count, zones_json, last_rule_ref, last_seen_ts
+             FROM hot_canary_ips WHERE client_ip = ?1 AND expires_at >= ?2 ORDER BY hit_count DESC`,
+          )
           .bind(incident.client_ip, nowSec)
           .all(),
-        env.OPS_DB.prepare(
-          `SELECT analyst_email, action, details_json, created_at
-           FROM analyst_audit_log WHERE target_id = ?1 ORDER BY id DESC LIMIT 10`,
-        )
+        opsRead
+          .prepare(
+            `SELECT analyst_email, action, details_json, created_at
+             FROM analyst_audit_log WHERE target_id = ?1 ORDER BY id DESC LIMIT 10`,
+          )
           .bind(incidentId)
           .all(),
-        env.OPS_DB.prepare(
-          `SELECT
-             SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS fp_incidents,
-             SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN event_count ELSE 0 END) AS fp_events,
-             SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp_incidents,
-             SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN event_count ELSE 0 END) AS tp_events,
-             COUNT(DISTINCT client_ip) AS distinct_ips,
-             COUNT(DISTINCT client_asn) AS distinct_asns
-           FROM incidents
-           WHERE zone_name = ?1 AND rule_id = ?2 AND path_template = ?3`,
-        )
+        opsRead
+          .prepare(
+            `SELECT
+               SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) AS fp_incidents,
+               SUM(CASE WHEN verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN event_count ELSE 0 END) AS fp_events,
+               SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN 1 ELSE 0 END) AS tp_incidents,
+               SUM(CASE WHEN verdict IN ('TRUE_POSITIVE', 'LIKELY_TP') THEN event_count ELSE 0 END) AS tp_events,
+               COUNT(DISTINCT client_ip) AS distinct_ips,
+               COUNT(DISTINCT client_asn) AS distinct_asns
+             FROM incidents
+             WHERE zone_name = ?1 AND rule_id = ?2 AND path_template = ?3`,
+          )
           .bind(incident.zone_name, incident.rule_id, incident.path_template)
           .first<{
             fp_incidents: number | null;
@@ -662,7 +719,7 @@ export async function handleApiRequest(
       ? "HAVING SUM(CASE WHEN i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP', 'NEEDS_REVIEW') THEN 1 ELSE 0 END) > 0"
       : "HAVING SUM(CASE WHEN i.verdict IN ('FALSE_POSITIVE', 'LIKELY_FP') THEN 1 ELSE 0 END) > 0";
 
-    const aggRes = await env.OPS_DB.prepare(
+    const aggRes = await opsRead.prepare(
       `SELECT
          i.zone_name,
          MAX(COALESCE(i.ruleset_id, c.ruleset_id)) AS ruleset_id,
@@ -753,7 +810,7 @@ export async function handleApiRequest(
       zoneClause = ` AND i.zone_name = ?${params.length}`;
     }
 
-    const res = await env.OPS_DB.prepare(
+    const res = await opsRead.prepare(
       `SELECT i.zone_name, i.verdict, i.event_count, i.owasp_breakdown_json
        FROM incidents i
        LEFT JOIN managed_rule_catalog c ON c.rule_id = i.rule_id
@@ -772,7 +829,7 @@ export async function handleApiRequest(
   // GET /api/canaries
   if (method === "GET" && path === "/api/canaries") {
     const nowSec = Math.floor(Date.now() / 1000);
-    const res = await env.OPS_DB.prepare(
+    const res = await hotRead.prepare(
       `SELECT client_ip, canary_category, max_severity, hit_count, zones_json,
               last_rule_ref, first_seen_ts, last_seen_ts
        FROM hot_canary_ips WHERE expires_at >= ?1
@@ -785,7 +842,7 @@ export async function handleApiRequest(
 
   // GET /api/cves
   if (method === "GET" && path === "/api/cves") {
-    const res = await env.OPS_DB.prepare(
+    const res = await opsRead.prepare(
       `SELECT cve_id, kev_flag, epss_score, cvss_score, affected_paths_json, summary, published_at, updated_at
        FROM cve_intel ORDER BY kev_flag DESC, COALESCE(epss_score, 0) DESC, published_at DESC LIMIT 200`,
     ).all();
@@ -894,17 +951,25 @@ export default {
       }
       return json({ ok: false, error: "Static assets binding unavailable" }, 404);
     } catch (err) {
+      const rayId = request.headers.get("cf-ray");
       console.error("waf-analyzer-dashboard unhandled error:", err);
       await recordWorkerError(env.OPS_DB, {
         worker: "waf-analyzer-dashboard",
         stage: "api_fetch",
         route: url.pathname,
         httpStatus: 500,
-        rayId: request.headers.get("cf-ray"),
+        rayId,
         error: err,
         recovered: false,
       });
-      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+      return json(
+        {
+          ok: false,
+          error: "Internal server error",
+          ...(rayId ? { rayId } : {}),
+        },
+        500,
+      );
     }
   },
 };

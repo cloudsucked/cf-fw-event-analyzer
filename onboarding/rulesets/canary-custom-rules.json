@@ -85,6 +85,30 @@
       "expression": "cf.bot_management.score eq 1 and not cf.bot_management.verified_bot and http.request.method in {\"POST\" \"PUT\" \"PATCH\" \"DELETE\"}"
     },
     {
+      "ref": "canary_ioc_malware_and_botnet_c2_crit",
+      "description": "canary:ioc:malware_and_botnet_c2:crit | Source IP in Cloudflare Managed Malware or Botnet C2 list",
+      "action": "log",
+      "enabled": true,
+      "entitlement": "advanced_managed_lists",
+      "expression": "ip.src in $cf.malware or ip.src in $cf.botnetcc"
+    },
+    {
+      "ref": "canary_ioc_cloudforce_one_recent_waf_attacker_high",
+      "description": "canary:ioc:cloudforce_one_recent_waf_attacker:high | Source IP flagged in Cloudforce One WAF threat intel (past 7 days)",
+      "action": "log",
+      "enabled": true,
+      "entitlement": "cloudforce_one_intel",
+      "expression": "any(cf.intel.ip.datasets[*] == \"waf\") or len(cf.intel.ip.attacker_names) > 0"
+    },
+    {
+      "ref": "canary_ioc_open_proxies_and_anonymizers_low",
+      "description": "canary:ioc:open_proxies_and_anonymizers:low | Source IP in Cloudflare Open Proxies list",
+      "action": "log",
+      "enabled": true,
+      "entitlement": "open_proxies_list",
+      "expression": "ip.src in $cf.open_proxies"
+    },
+    {
       "ref": "canary_cve_header_and_middleware_exploits_crit",
       "description": "canary:cve:header_and_middleware_exploits:crit | KEV/CVE header & middleware exploit signatures",
       "action": "log",

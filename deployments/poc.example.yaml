@@ -28,6 +28,18 @@ central_account:
   dashboard_access_aud: "<YOUR_DASHBOARD_ACCESS_AUD>"
   admin_access_aud: "<YOUR_ADMIN_ACCESS_AUD>"
   hpke_public_key: "<YOUR_HPKE_PUBLIC_KEY_BASE64>"
+  # Optional Level-2 scale isolation bindings (uncomment for 200+ zones):
+  # hot_cache_d1_database_id: "<YOUR_HOT_CACHE_D1_DATABASE_ID>"
+  # hot_cache_d1_database_name: "waf-analyzer-hot-cache"
+  # admin_cache_kv_id: "<YOUR_ADMIN_CACHE_KV_ID>"
+  # analytics_engine_dataset: "waf_analyzer_telemetry"
+  # allowed_email_domain: "example.com"
+
+scaling:
+  workflow_concurrency_limit: 25
+  queue_max_concurrency: 10
+  worker_cpu_ms: 120000
+  max_workflows_per_batch: 100
 
 features:
   http_filter_mode: "security_first"

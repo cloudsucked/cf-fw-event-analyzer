@@ -34,32 +34,34 @@ type CampaignSortKey =
   | "hits"
   | "last_seen";
 
-const TODAY = new Date().toISOString().slice(0, 10);
-
-const SQL_PRESETS: Array<{ label: string; sql: string }> = [
-  {
-    label: "Recent Firewall Events",
-    sql: `SELECT event_ts, zone_name, action, source, rule_id, client_ip, path, waf_attack_score, has_matched_payload\nFROM waf.firewall_events\nWHERE event_date = '${TODAY}'\nLIMIT 50`,
-  },
-  {
-    label: "Recent Canary Hits",
-    sql: `SELECT event_ts, zone_name, client_ip, canary_category, canary_severity, ref, path\nFROM waf.canary_events\nWHERE event_date = '${TODAY}'\nLIMIT 50`,
-  },
-  {
-    label: "Recent Verdicts",
-    sql: `SELECT decided_at, zone_name, rule_id, client_ip, verdict, tp_probability, confidence, decision_source, exposure_risk\nFROM waf.verdicts\nWHERE event_date = '${TODAY}'\nLIMIT 50`,
-  },
-  {
-    label: "Security-Filtered HTTP Requests",
-    sql: `SELECT event_ts, zone_name, ray_id, client_ip, bot_score, ja4, waf_attack_score, edge_response_status, security_action\nFROM waf.http_requests\nWHERE event_date = '${TODAY}'\nLIMIT 50`,
-  },
-];
+function buildSqlPresets(utcDate = new Date().toISOString().slice(0, 10)): Array<{ label: string; sql: string }> {
+  return [
+    {
+      label: "Recent Firewall Events",
+      sql: `SELECT event_ts, zone_name, action, source, rule_id, client_ip, path, waf_attack_score, has_matched_payload\nFROM waf.firewall_events\nWHERE event_date = '${utcDate}'\nLIMIT 50`,
+    },
+    {
+      label: "Recent Canary Hits",
+      sql: `SELECT event_ts, zone_name, client_ip, canary_category, canary_severity, ref, path\nFROM waf.canary_events\nWHERE event_date = '${utcDate}'\nLIMIT 50`,
+    },
+    {
+      label: "Recent Verdicts",
+      sql: `SELECT decided_at, zone_name, rule_id, client_ip, verdict, tp_probability, confidence, decision_source, exposure_risk\nFROM waf.verdicts\nWHERE event_date = '${utcDate}'\nLIMIT 50`,
+    },
+    {
+      label: "Security-Filtered HTTP Requests",
+      sql: `SELECT event_ts, zone_name, ray_id, client_ip, bot_score, ja4, waf_attack_score, edge_response_status, security_action\nFROM waf.http_requests\nWHERE event_date = '${utcDate}'\nLIMIT 50`,
+    },
+  ];
+}
 
 export default function App() {
   const [analystEmail, setAnalystEmail] = useState<string>("Loading...");
   const [tab, setTab] = useState<TabId>("incidents");
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
+  const [totalMatchingIncidents, setTotalMatchingIncidents] = useState<number>(0);
+  const [incidentsTruncated, setIncidentsTruncated] = useState<boolean>(false);
   const [campaigns, setCampaigns] = useState<CollapsedCampaignSummary[]>([]);
   const [fpCandidates, setFpCandidates] = useState<FpTuningCandidate[]>([]);
   const [owaspZones, setOwaspZones] = useState<ZoneOwaspAdvisor[]>([]);
@@ -76,8 +78,16 @@ export default function App() {
   const [sourceFilter, setSourceFilter] = useState<string>("ALL");
   const [payloadFilter, setPayloadFilter] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [debouncedSearch, setDebouncedSearch] = useState<string>("");
   const [sortKey, setSortKey] = useState<CampaignSortKey>("last_seen");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
   const toggleSort = useCallback((key: CampaignSortKey) => {
     setSortKey((prev) => {
@@ -98,74 +108,105 @@ export default function App() {
   const [overrideReason, setOverrideReason] = useState<string>("");
   const [busyAction, setBusyAction] = useState<boolean>(false);
 
-  const [sqlQuery, setSqlQuery] = useState<string>(SQL_PRESETS[0].sql);
+  const sqlPresets = useMemo(() => buildSqlPresets(), [tab]);
+  const [sqlQuery, setSqlQuery] = useState<string>(() => buildSqlPresets()[0].sql);
   const [sqlResult, setSqlResult] = useState<unknown>(null);
   const [sqlRunning, setSqlRunning] = useState<boolean>(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
+  const loadStaticData = useCallback(async () => {
+    const [meRes, ovRes, canRes, cveRes] = await Promise.all([
+      fetch("/api/me"),
+      fetch("/api/overview"),
+      fetch("/api/canaries"),
+      fetch("/api/cves"),
+    ]);
+
+    if (!meRes.ok) {
+      const err = (await meRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error ?? `Authentication required (HTTP ${meRes.status})`);
+    }
+
+    const meData = (await meRes.json()) as { analyst: { email: string } };
+    setAnalystEmail(meData.analyst.email);
+
+    if (ovRes.ok) setOverview((await ovRes.json()) as OverviewResponse);
+    if (canRes.ok) {
+      const data = (await canRes.json()) as { canaries: CanaryRow[] };
+      setCanaries(data.canaries);
+    }
+    if (cveRes.ok) {
+      const data = (await cveRes.json()) as { cves: CveRow[] };
+      setCves(data.cves);
+    }
+  }, []);
+
+  const loadZoneTuning = useCallback(async () => {
+    const zoneParam = zoneFilter !== "ALL" ? `?zone=${encodeURIComponent(zoneFilter)}` : "";
+    const [fpRes, owaspRes] = await Promise.all([
+      fetch(`/api/fp-candidates${zoneParam}`),
+      fetch(`/api/owasp-advisor${zoneParam}`),
+    ]);
+    if (fpRes.ok) {
+      const data = (await fpRes.json()) as { candidates: FpTuningCandidate[] };
+      setFpCandidates(data.candidates ?? []);
+    }
+    if (owaspRes.ok) {
+      const data = (await owaspRes.json()) as { zones: ZoneOwaspAdvisor[] };
+      setOwaspZones(data.zones ?? []);
+    }
+  }, [zoneFilter]);
+
+  const loadIncidents = useCallback(async () => {
+    const params = new URLSearchParams();
+    if (verdictFilter !== "ALL") params.set("verdict", verdictFilter);
+    if (zoneFilter !== "ALL") params.set("zone", zoneFilter);
+    if (debouncedSearch) params.set("search", debouncedSearch);
+
+    const incRes = await fetch(`/api/incidents?${params.toString()}`);
+    if (incRes.ok) {
+      const data = (await incRes.json()) as {
+        incidents: IncidentSummary[];
+        campaigns?: CollapsedCampaignSummary[];
+        totalMatching?: number;
+        truncated?: boolean;
+      };
+      setIncidents(data.incidents);
+      setCampaigns(data.campaigns ?? []);
+      setTotalMatchingIncidents(data.totalMatching ?? data.incidents.length);
+      setIncidentsTruncated(Boolean(data.truncated));
+    }
+  }, [verdictFilter, zoneFilter, debouncedSearch]);
+
   const loadAll = useCallback(async () => {
     setErrorMsg(null);
     try {
-      const params = new URLSearchParams();
-      if (verdictFilter !== "ALL") params.set("verdict", verdictFilter);
-      if (zoneFilter !== "ALL") params.set("zone", zoneFilter);
-      if (searchQuery.trim()) params.set("search", searchQuery.trim());
-
-      const zoneParam = zoneFilter !== "ALL" ? `?zone=${encodeURIComponent(zoneFilter)}` : "";
-
-      const [meRes, ovRes, incRes, fpRes, owaspRes, canRes, cveRes] = await Promise.all([
-        fetch("/api/me"),
-        fetch("/api/overview"),
-        fetch(`/api/incidents?${params.toString()}`),
-        fetch(`/api/fp-candidates${zoneParam}`),
-        fetch(`/api/owasp-advisor${zoneParam}`),
-        fetch("/api/canaries"),
-        fetch("/api/cves"),
-      ]);
-
-      if (!meRes.ok) {
-        const err = (await meRes.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error ?? `Authentication required (HTTP ${meRes.status})`);
-      }
-
-      const meData = (await meRes.json()) as { analyst: { email: string } };
-      setAnalystEmail(meData.analyst.email);
-
-      if (ovRes.ok) setOverview((await ovRes.json()) as OverviewResponse);
-      if (incRes.ok) {
-        const data = (await incRes.json()) as {
-          incidents: IncidentSummary[];
-          campaigns?: CollapsedCampaignSummary[];
-        };
-        setIncidents(data.incidents);
-        setCampaigns(data.campaigns ?? []);
-      }
-      if (fpRes.ok) {
-        const data = (await fpRes.json()) as { candidates: FpTuningCandidate[] };
-        setFpCandidates(data.candidates ?? []);
-      }
-      if (owaspRes.ok) {
-        const data = (await owaspRes.json()) as { zones: ZoneOwaspAdvisor[] };
-        setOwaspZones(data.zones ?? []);
-      }
-      if (canRes.ok) {
-        const data = (await canRes.json()) as { canaries: CanaryRow[] };
-        setCanaries(data.canaries);
-      }
-      if (cveRes.ok) {
-        const data = (await cveRes.json()) as { cves: CveRow[] };
-        setCves(data.cves);
-      }
+      await Promise.all([loadStaticData(), loadZoneTuning(), loadIncidents()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [verdictFilter, zoneFilter, searchQuery]);
+  }, [loadStaticData, loadZoneTuning, loadIncidents]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    setErrorMsg(null);
+    void loadStaticData().catch((err) => {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    });
+  }, [loadStaticData]);
+
+  useEffect(() => {
+    void loadZoneTuning().catch((err) => {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    });
+  }, [loadZoneTuning]);
+
+  useEffect(() => {
+    void loadIncidents().catch((err) => {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    });
+  }, [loadIncidents]);
 
   const loadDetail = useCallback(async (incidentId: string) => {
     setSelectedId(incidentId);
@@ -807,6 +848,21 @@ export default function App() {
                 for Adjudication Detail
               </span>
             </div>
+            {incidentsTruncated && (
+              <div
+                style={{
+                  padding: "8px 14px",
+                  background: "rgba(250, 204, 21, 0.12)",
+                  borderBottom: "1px solid rgba(250, 204, 21, 0.3)",
+                  color: "#fde68a",
+                  fontSize: "0.82rem",
+                }}
+              >
+                Showing the most recent <strong>{incidents.length.toLocaleString()}</strong> of{" "}
+                <strong>{totalMatchingIncidents.toLocaleString()}</strong> matching incidents.
+                Narrow by zone, verdict, or search query for complete campaign collapsing.
+              </div>
+            )}
             <div className="table-wrap">
               <table>
                 <thead>
@@ -1118,7 +1174,7 @@ export default function App() {
 
       {tab === "sql" && (
         <SqlExplorerTab
-          presets={SQL_PRESETS}
+          presets={sqlPresets}
           sqlQuery={sqlQuery}
           sqlResult={sqlResult}
           sqlRunning={sqlRunning}

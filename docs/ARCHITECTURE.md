@@ -105,12 +105,14 @@ Use native **Logpush Filters (`filter`)** (free on Enterprise) instead of paid L
 
 2. **`http_requests` → `https://logpush.<domain>/v1/http-requests?header_Authorization=Bearer%20<URL_ENCODED_SECRET>&header_X-Source-Account-Id=<ACCOUNT_ID>`**
    - `max_upload_bytes: 5000000`, `max_upload_interval_seconds: 30`, projected to the ~33 security/fingerprint fields in `onboarding/logpush/http-requests-security.json`.
-   - **Recommended `security_first` Logpush Filter** (~95% volume reduction vs raw traffic, cutting Basin Pipelines costs by ~75% while excluding unscored `0` rows):
+   - **Recommended `security_first` Logpush Filter** (~95% volume reduction vs raw traffic, cutting Basin Pipelines costs by ~75% while capturing `log`-mode Managed WAF hits via `SecuritySources` and excluding unscored `0` rows):
      ```json
      {
        "where": {
          "or": [
            { "key": "SecurityAction", "operator": "!eq", "value": "" },
+           { "key": "SecuritySources", "operator": "contains", "value": "firewallManaged" },
+           { "key": "SecuritySources", "operator": "contains", "value": "waf" },
            { "and": [{ "key": "BotScore", "operator": "gt", "value": 0 }, { "key": "BotScore", "operator": "lt", "value": 30 }] },
            { "and": [{ "key": "WAFAttackScore", "operator": "gt", "value": 0 }, { "key": "WAFAttackScore", "operator": "leq", "value": 80 }] },
            { "key": "EdgeResponseStatus", "operator": "geq", "value": 400 }
@@ -118,7 +120,7 @@ Use native **Logpush Filters (`filter`)** (free on Enterprise) instead of paid L
        }
      }
      ```
-   - *Note on `0` scores & `log`-only rules:* `WAFAttackScore == 0` and `BotScore == 0` indicate unscored traffic and **must** be excluded (`gt: 0`) so static/unscored `200 OK` traffic doesn't bypass the filter. Because `SecurityAction` only populates for terminating actions (`block`, `managedChallenge`, etc.), Managed WAF rules running in non-terminating `log` mode with clean scores (`WAFAttackScore > 80` and `BotScore >= 30`) will not match `security_first` unless `dynamic_only` mode is used instead.
+   - *Note on `0` scores & `log`-only rules:* `WAFAttackScore == 0` and `BotScore == 0` indicate unscored traffic and **must** be excluded (`gt: 0`) so static/unscored `200 OK` traffic doesn't bypass the filter. Including `SecuritySources` contains `firewallManaged` / `waf` ensures Managed WAF rules running in non-terminating `log` mode still populate `hot_ray_context`.
 
 ### 4.2 Account-Level Canary Rulesets
 Deployed once per Enterprise account (`cf.zone.plan eq "ENT"`) in `http_request_firewall_custom` and `http_ratelimit` — **all using `action = "log"`** (non-terminating so requests still reach WAF Attack Score & Managed Rulesets).
@@ -132,7 +134,7 @@ Rules declare `requires_entitlement` tags (`bot_management`, `cloudforce_one_int
 ### 4.3 Shared WAF Payload Encryption Keypair (HPKE)
 - Single X25519 HPKE keypair generated via `matched-data-cli` and configured across source accounts.
 - Private key stored in **Cloudflare Secrets Store** as a JSON keyring (`{"current": "<b64>", "previous": "<b64>"}`) for zero-downtime key rotation across accounts.
-- Decryption uses `@hpke/core`, `@hpke/dhkem-x25519`, `@hpke/chacha20poly1305` (backed by `workerd`'s native C++ WebCrypto) with module-scoped `CryptoKey` caching.
+- Decryption uses `@hpke/core`, `@hpke/dhkem-x25519` (X25519 via WebCrypto), and `@hpke/chacha20poly1305` (JS AEAD, since WebCrypto does not expose ChaCha20-Poly1305 natively), guarded by module-scoped `CryptoKey` caching, per-upload ciphertext deduplication, a per-slice unique decryption cap (`maxDecrypts = 400`), and `limits.cpuMs` headroom (`120s–180s`).
 
 ---
 
@@ -152,7 +154,10 @@ Rules declare `requires_entitlement` tags (`bot_management`, `cloudforce_one_int
    - Deduplicates security-tagged `http_requests` (`SecurityRuleID !== "" || SecurityRuleIDs?.length > 0 || WAFAttackScore in 1..50`) by `(account_id, zone_name, rule_id, client_ip)` within each slice before upserting D1's 1-hour TTL `hot_ray_context` table.
    - Aggregates `canary:*` / `ratelimit` / `l7ddos` / `leaked_cred` events per `(client_ip, canary_category)` within each slice before upserting D1's 6-hour rolling `hot_canary_ips` summary.
    - Packs Managed WAF events (excluding non-WAF managed rulesets like AI Crawl Control) into `env.TRIAGE_QUEUE.sendBatch()` with strict byte bounds: `<= 40` events and `<= 60 KB` per message (`<= 115 KB` hard ceiling with queue-copy payload truncation, well under Queues' 128 KB/message cap), and `<= 100` messages / `<= 220 KB` total per `sendBatch()` call (well under Queues' 256 KB batch cap).
-   - **D1 Capacity Guard (10 GB per-DB hard limit):** A 30-minute cron prunes expired hot tables (`hot_ray_context`, `hot_canary_ips`, `incidents`, `judge_evidence`, `population_baseline`, `ingest_metrics_1m`, `ai_metrics_1m`, `worker_errors`) keeping a rolling **7-day hot operational window** in D1 while full 30d+ immutable history lives in Basin `waf.verdicts`. Shard D1 databases per source account if projected single-DB hot storage approaches `7 GB`.
+   - **D1 Capacity, Read Replication & Level-2 Isolation:**
+     - All read-only paths in `dashboard`, `admin-dashboard`, and `judge-engine` use the D1 Sessions API (`withSession("first-unconstrained")`), automatically leveraging Cloudflare D1 Global Read Replication at $0 extra cost once enabled on the database (`PUT /accounts/:id/d1/database/:db {"read_replication":{"mode":"auto"}}`).
+     - A 30-minute cron prunes expired hot tables in bounded 2,000-row chunks (`chunkedDelete` via `rowid IN (SELECT ... LIMIT 2000)`) so sweeps stay well below D1's 30s query limit and 10 GB per-DB hard cap.
+     - For 200–1,500+ zones, configure optional Level-2 bindings in your deployment manifest (`hot_cache_d1_database_id` using `db/hot-cache-schema.sql`, `admin_cache_kv_id` for cross-POP 60s health caching, and `analytics_engine_dataset` for high-cardinality telemetry) plus Basin Catalog compaction (`npx wrangler basin catalog compaction enable <BUCKET> --target-size 128 --token <TOKEN>`) and snapshot expiration (`npx wrangler basin catalog snapshot-expiration enable <BUCKET> --older-than-days 7 --retain-last 10 --token <TOKEN>`).
 
 ---
 
@@ -180,11 +185,11 @@ Schemas and SQL live in `config/basin/`:
 - **Queue-Driven 60-Minute Incident Clustering (`packages/judge-engine/src/cluster.ts`):**
   - Strictly filters to Managed WAF events, collapses co-triggered rules on the same `RayID` (preserving OWASP sub-rule contributions and preferring terminal `949110` / HPKE-decrypted rules), and normalizes noisy scanner path variants (`/:any/.env`, `/:any/.git`, `/:exploit_payload`).
   - Fingerprints incidents by `SHA256(account_id | zone_name | rule_id | canonical_path | client_ip | bucket60m)` into deterministic `inc_<24hex>` IDs.
-  - Upserts into D1 `incidents` (`ON CONFLICT(incident_id)`), updates `population_baseline` using exact `COUNT(DISTINCT client_ip)` over `incidents`, and spawns `IncidentJudgementWorkflow` via `createBatch` (25 per batch, with per-instance fallback tolerating `409 already exists`).
-  - A 5-minute scheduled reconciler (`reconcilePendingIncidents`) catches any `pending` incident missing a `workflow_instance_id`.
-- **`IncidentJudgementWorkflow` Steps (5 base steps + up to 2 conditional AI steps, `successRetention: "24 hours"`, `errorRetention: "3 days"`):**
+  - Upserts into D1 `incidents` (`ON CONFLICT(incident_id)`) persisting the normalized canonical `path_template`, and spawns `IncidentJudgementWorkflow` via `createBatch` (25 per batch, capped by `MAX_WORKFLOWS_PER_BATCH` burst governor, Queue `maxConcurrency`, and native Workflow `concurrency.limit` with 429 deferral to the reconciler).
+  - A 5-minute scheduled reconciler (`reconcilePendingIncidents(250)`) drains any `pending` incident missing a `workflow_instance_id`.
+- **`IncidentJudgementWorkflow` Steps (5 base steps + up to 2 conditional AI steps, `concurrency.limit: 25`, `successRetention: "24 hours"`, `errorRetention: "3 days"`):**
   0. `wait-for-http-enrichment`: On fresh Queue-triggered runs, executes `step.sleep("wait-for-http-enrichment", "45 seconds")` (consumes **0** Workflow concurrency slots) so async `http_requests` Logpush (30s interval) lands in D1 `hot_ray_context` before judging. Skipped on manual `forceAi` re-judges.
-  1. `load-d1-context`: Loads the full incident row (including `sample_query`, vector WAF sub-scores, `ai_injection_score`, `owasp_breakdown_json`, and edge/origin status), correlated D1 `hot_ray_context` (by `ray_id` or `dedup_key`), 6h `hot_canary_ips`, exact 7-day distinct-IP & distinct-ASN population stats from `incidents`, top 250 KEV-prioritized `cve_intel` rows, and persistent `rule_override_stats` (global, zone, and path scopes) — zero Basin SQL scans.
+  1. `load-d1-context`: Loads the incident via D1 read replica (`withSession`), short-circuiting immediately if `decision_source === 'analyst_override'` (preserving human overrides in both D1 and Basin `waf.verdicts`). Otherwise loads correlated `hot_ray_context` & `hot_canary_ips` (from `HOT_CACHE_DB` or `OPS_DB`), account-scoped 7-day distinct-IP & distinct-ASN population stats via `idx_incidents_pop_acct_lookup`, isolate-cached top-250 `cve_intel` (5-min TTL), and persistent `rule_override_stats` — zero Basin SQL scans.
   2. `run-deterministic-ensemble`: Runs all 6 deterministic judges (`AttackScoreJudge`, `PayloadHeuristicJudge`, `BotFingerprintJudge`, `CanaryReputationJudge`, `CVEIntelJudge`, `PopulationBaselineJudge`) and computes the preliminary empirical-Bayes posterior (using `owasp_breakdown_json` PL contributions for `949110`).
   3. `run-tier1-clef-decision` *(Conditional)*: Triggered when `matched_data_decrypted` exists AND the deterministic posterior is uncertain/conflicting (or `forceAi` is requested). Invokes **`@cf/cloudflare/clef`** (`noul` / `choice` / `score`, calibrated probabilities, `$0` output tokens).
   4. `run-tier2-inkling-reasoning` *(Conditional Escalation)*: Triggered only when Tier-1 + deterministic signals remain uncertain, conflicting, or high-exposure. Invokes **`@cf/thinkingmachines/inkling-2-small`** (`reasoning_effort: "low"`) for deep forensic rationale and narrow WAF exception hints.

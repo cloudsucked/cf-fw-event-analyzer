@@ -25,6 +25,22 @@ cf_get() {
   curl -sS "${CF_API}$1" -H "Authorization: Bearer ${CF_API_TOKEN}"
 }
 
+fetch_all_active_zones() {
+  local page=1 total_pages=1 combined='[]' page_json
+  while [[ "$page" -le "$total_pages" ]]; do
+    page_json="$(cf_get "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50&page=${page}")"
+    if [[ "$(echo "$page_json" | jq -r '.success')" != "true" ]]; then
+      break
+    fi
+    combined="$(jq -cn --argjson acc "$combined" --argjson cur "$(echo "$page_json" | jq '.result // []')" '$acc + $cur')"
+    total_pages="$(echo "$page_json" | jq -r '.result_info.total_pages // 1')"
+    page=$((page + 1))
+  done
+  echo "$combined"
+}
+
+ALL_ZONES_ARRAY="$(fetch_all_active_zones)"
+
 echo "=== WAF Analyzer Onboarding Verification (Account ${TARGET_ACCOUNT_ID}) ==="
 
 # 1. Ingest Gateway Health
@@ -43,8 +59,7 @@ ACCT_LP="$(cf_get "/accounts/${TARGET_ACCOUNT_ID}/logpush/jobs" | jq -r '.result
 if [[ -n "$ACCT_LP" ]]; then
   echo "$ACCT_LP"
 else
-  ZONES_JSON="$(cf_get "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50")"
-  echo "$ZONES_JSON" | jq -c '.result[]?' | while read -r z; do
+  echo "$ALL_ZONES_ARRAY" | jq -c '.[]?' | while read -r z; do
     zid="$(echo "$z" | jq -r '.id')"
     zname="$(echo "$z" | jq -r '.name')"
     jobs="$(cf_get "/zones/${zid}/logpush/jobs" | jq -r --arg zn "$zname" '.result[]? | select(.name | startswith("waf-analyzer-")) | "  PASS  [\($zn)] \(.name) (dataset=\(.dataset), enabled=\(.enabled), last_complete=\(.last_complete // "pending"))"')"
@@ -75,7 +90,7 @@ check_ep() {
   '
 }
 check_ep "account-root" "/accounts/${TARGET_ACCOUNT_ID}/rulesets"
-cf_get "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50" | jq -c '.result[]?' | while read -r z; do
+echo "$ALL_ZONES_ARRAY" | jq -c '.[]?' | while read -r z; do
   check_ep "$(echo "$z" | jq -r '.name')" "/zones/$(echo "$z" | jq -r '.id')/rulesets"
 done
 

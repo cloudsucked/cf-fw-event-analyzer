@@ -10,6 +10,9 @@ export default defineConfig({
     entrypoint: "./src/index.ts",
     compatibilityDate: "2026-11-26",
     workersDev: false,
+    limits: {
+      cpuMs: m.workerCpuMs,
+    },
     observability: {
       enabled: true,
       headSamplingRate: 1,
@@ -32,6 +35,21 @@ export default defineConfig({
         id: m.d1DatabaseId,
         name: m.d1DatabaseName,
       }),
+      ...(m.hotCacheD1DatabaseId
+        ? {
+            HOT_CACHE_DB: bindings.d1({
+              id: m.hotCacheD1DatabaseId,
+              name: m.hotCacheD1DatabaseName ?? `${m.d1DatabaseName}-hot-cache`,
+            }),
+          }
+        : {}),
+      ...(m.analyticsEngineDataset
+        ? {
+            TELEMETRY_AE: bindings.analyticsEngineDataset({
+              name: m.analyticsEngineDataset,
+            }),
+          }
+        : {}),
       TRIAGE_QUEUE: bindings.queue({
         name: m.triageQueueName,
       }),

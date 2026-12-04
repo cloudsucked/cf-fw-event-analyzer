@@ -1,3 +1,4 @@
+import { d1ReadSession, resolveHotCacheDb } from "@firewall-analyzer/shared";
 import type { AdminEnv } from "./env";
 
 export type TelemetryWindow = "5m" | "60m" | "24h" | "7d";
@@ -250,9 +251,11 @@ export function parseTelemetryWindow(raw: string | null): TelemetryWindow {
   return "60m";
 }
 
-function sanitizeDestination(dest: string): string {
+export function sanitizeDestination(dest: string): string {
   // Never expose query/header secrets if present in a destination_conf
-  return dest.replace(/(header_Authorization=)[^&]+/gi, "$1[REDACTED]");
+  return dest
+    .replace(/(header_Authorization=)[^&]+/gi, "$1[REDACTED]")
+    .replace(/(header_X-Ingest-Secret=)[^&]+/gi, "$1[REDACTED]");
 }
 
 async function fetchJsonWithTimeout<T>(
@@ -363,14 +366,12 @@ async function safeD1First<T>(
 }
 
 async function collectD1TableCounts(
-  db: D1Database,
+  env: AdminEnv,
   warnings: string[],
 ): Promise<Array<{ name: string; rows: number }>> {
-  const tableNames = [
+  const opsTables = [
     "incidents",
     "judge_evidence",
-    "hot_ray_context",
-    "hot_canary_ips",
     "population_baseline",
     "rule_override_stats",
     "cve_intel",
@@ -381,14 +382,31 @@ async function collectD1TableCounts(
     "analyst_audit_log",
     "account_directory",
   ];
+  const hotTables = ["hot_ray_context", "hot_canary_ips"];
+
   try {
-    const results = await db.batch<{ rows: number }>(
-      tableNames.map((name) => db.prepare(`SELECT COUNT(*) AS rows FROM ${name}`)),
-    );
-    return tableNames.map((name, i) => ({
-      name,
-      rows: Number(results[i]?.results?.[0]?.rows ?? 0),
-    }));
+    const opsRead = d1ReadSession(env.OPS_DB);
+    const hotRead = d1ReadSession(resolveHotCacheDb(env));
+
+    const [opsResults, hotResults] = await Promise.all([
+      opsRead.batch<{ rows: number }>(
+        opsTables.map((name) => opsRead.prepare(`SELECT COUNT(*) AS rows FROM ${name}`)),
+      ),
+      hotRead.batch<{ rows: number }>(
+        hotTables.map((name) => hotRead.prepare(`SELECT COUNT(*) AS rows FROM ${name}`)),
+      ),
+    ]);
+
+    return [
+      ...opsTables.map((name, i) => ({
+        name,
+        rows: Number(opsResults[i]?.results?.[0]?.rows ?? 0),
+      })),
+      ...hotTables.map((name, i) => ({
+        name,
+        rows: Number(hotResults[i]?.results?.[0]?.rows ?? 0),
+      })),
+    ];
   } catch (err) {
     warnings.push(`D1 table counts failed: ${err instanceof Error ? err.message : String(err)}`);
     return [];
@@ -801,55 +819,44 @@ async function collectWorkerErrorLogs(
   return { logs };
 }
 
+const MAX_ZONE_DISCOVERY_PAGES = 5;
+const MAX_PER_ZONE_LOGPUSH_PROBES = 40;
+
 async function collectLogpushJobs(
   token: string,
   accountId: string,
 ): Promise<{ jobs: LogpushJobSummary[]; controlPlaneZones: string[]; warning?: string }> {
   const headers = { Authorization: `Bearer ${token}` };
-  const zonesRes = await fetchJsonWithTimeout<{
-    success?: boolean;
-    result?: Array<{ id: string; name: string; status: string }>;
-  }>(`https://api.cloudflare.com/client/v4/zones?account.id=${accountId}&per_page=50`, { headers });
-
-  if (!zonesRes.ok || !zonesRes.data?.result) {
-    return {
-      jobs: [],
-      controlPlaneZones: [],
-      warning: `Zone Logpush discovery unavailable: ${zonesRes.error ?? "no result"}`,
-    };
-  }
-
   const jobs: LogpushJobSummary[] = [];
   const controlPlaneZones: string[] = [];
+  const warnings: string[] = [];
 
-  await Promise.all(
-    zonesRes.data.result.map(async (zone) => {
-      const res = await fetchJsonWithTimeout<{
-        success?: boolean;
-        result?: Array<{
-          id: number;
-          name?: string;
-          dataset?: string;
-          enabled?: boolean;
-          destination_conf?: string;
-          last_complete?: string | null;
-          last_error?: string | null;
-          error_message?: string | null;
-        }>;
-      }>(`https://api.cloudflare.com/client/v4/zones/${zone.id}/logpush/jobs`, { headers });
+  // 1. Check account-level Logpush jobs first (1 API call, scales to 1,500+ zones safely)
+  const acctJobsRes = await fetchJsonWithTimeout<{
+    success?: boolean;
+    result?: Array<{
+      id: number;
+      name?: string;
+      dataset?: string;
+      enabled?: boolean;
+      destination_conf?: string;
+      last_complete?: string | null;
+      last_error?: string | null;
+      error_message?: string | null;
+    }>;
+  }>(`https://api.cloudflare.com/client/v4/accounts/${accountId}/logpush/jobs`, { headers });
 
-      const zoneJobs = res.data?.result ?? [];
-      if (zoneJobs.length === 0) {
-        controlPlaneZones.push(zone.name);
-        return;
-      }
-
-      for (const j of zoneJobs) {
+  let hasAccountWafJobs = false;
+  if (acctJobsRes.ok && Array.isArray(acctJobsRes.data?.result)) {
+    for (const j of acctJobsRes.data.result) {
+      const jobName = j.name || `acct-job-${j.id}`;
+      if (jobName.startsWith("waf-analyzer-") || j.dataset === "firewall_events" || j.dataset === "http_requests") {
+        if (jobName.startsWith("waf-analyzer-")) hasAccountWafJobs = true;
         jobs.push({
-          zoneId: zone.id,
-          zoneName: zone.name,
+          zoneId: `account:${accountId}`,
+          zoneName: "[account-wide]",
           jobId: j.id,
-          name: j.name || `job-${j.id}`,
+          name: jobName,
           dataset: j.dataset || "unknown",
           enabled: Boolean(j.enabled),
           destination: sanitizeDestination(j.destination_conf || ""),
@@ -858,11 +865,97 @@ async function collectLogpushJobs(
           errorMessage: j.error_message ?? null,
         });
       }
-    }),
-  );
+    }
+  }
+
+  // 2. Paginate active zones (up to 250 zones)
+  const allZones: Array<{ id: string; name: string; status: string }> = [];
+  let totalZonesReported = 0;
+  for (let page = 1; page <= MAX_ZONE_DISCOVERY_PAGES; page++) {
+    const zonesRes = await fetchJsonWithTimeout<{
+      success?: boolean;
+      result?: Array<{ id: string; name: string; status: string }>;
+      result_info?: { total_pages?: number; total_count?: number };
+    }>(
+      `https://api.cloudflare.com/client/v4/zones?account.id=${accountId}&status=active&per_page=50&page=${page}`,
+      { headers },
+    );
+    if (!zonesRes.ok || !Array.isArray(zonesRes.data?.result)) {
+      if (page === 1 && jobs.length === 0) {
+        return {
+          jobs: [],
+          controlPlaneZones: [],
+          warning: `Zone Logpush discovery unavailable: ${zonesRes.error ?? "no result"}`,
+        };
+      }
+      break;
+    }
+    allZones.push(...zonesRes.data.result);
+    totalZonesReported = zonesRes.data.result_info?.total_count ?? allZones.length;
+    const totalPages = zonesRes.data.result_info?.total_pages ?? 1;
+    if (page >= totalPages || zonesRes.data.result.length < 50) break;
+  }
+
+  // 3. Only fan out per-zone Logpush API calls when account-level jobs are not covering the account,
+  //    and cap fan-out at MAX_PER_ZONE_LOGPUSH_PROBES to protect Cloudflare's 1,200 req/5min limit.
+  if (!hasAccountWafJobs) {
+    const zonesToProbe = allZones.slice(0, MAX_PER_ZONE_LOGPUSH_PROBES);
+    if (totalZonesReported > MAX_PER_ZONE_LOGPUSH_PROBES) {
+      warnings.push(
+        `Account has ${totalZonesReported} zones without account-level Logpush; capped per-zone Logpush probes at ${MAX_PER_ZONE_LOGPUSH_PROBES} to protect Cloudflare API rate limits. Prefer account-level Logpush jobs.`,
+      );
+    }
+
+    // Probe in small concurrent batches of 6 (matching Workers' 6 simultaneous open connections limit)
+    for (let i = 0; i < zonesToProbe.length; i += 6) {
+      const batch = zonesToProbe.slice(i, i + 6);
+      await Promise.all(
+        batch.map(async (zone) => {
+          const res = await fetchJsonWithTimeout<{
+            success?: boolean;
+            result?: Array<{
+              id: number;
+              name?: string;
+              dataset?: string;
+              enabled?: boolean;
+              destination_conf?: string;
+              last_complete?: string | null;
+              last_error?: string | null;
+              error_message?: string | null;
+            }>;
+          }>(`https://api.cloudflare.com/client/v4/zones/${zone.id}/logpush/jobs`, { headers });
+
+          const zoneJobs = res.data?.result ?? [];
+          if (zoneJobs.length === 0) {
+            controlPlaneZones.push(zone.name);
+            return;
+          }
+
+          for (const j of zoneJobs) {
+            jobs.push({
+              zoneId: zone.id,
+              zoneName: zone.name,
+              jobId: j.id,
+              name: j.name || `job-${j.id}`,
+              dataset: j.dataset || "unknown",
+              enabled: Boolean(j.enabled),
+              destination: sanitizeDestination(j.destination_conf || ""),
+              lastComplete: j.last_complete ?? null,
+              lastError: j.last_error ?? null,
+              errorMessage: j.error_message ?? null,
+            });
+          }
+        }),
+      );
+    }
+  }
 
   jobs.sort((a, b) => a.zoneName.localeCompare(b.zoneName) || a.dataset.localeCompare(b.dataset));
-  return { jobs, controlPlaneZones: controlPlaneZones.sort() };
+  return {
+    jobs,
+    controlPlaneZones: controlPlaneZones.sort(),
+    warning: warnings.length > 0 ? warnings.join("; ") : undefined,
+  };
 }
 
 async function collectQueues(
@@ -949,9 +1042,9 @@ async function collectQueues(
 async function collectWorkflows(
   token: string,
   accountId: string,
+  targetNames: string[] = ["waf-incident-judgement", "waf-cve-feed-sync"],
 ): Promise<{ workflows: WorkflowSummary[]; warning?: string }> {
   const headers = { Authorization: `Bearer ${token}` };
-  const targetNames = ["waf-incident-judgement", "waf-cve-feed-sync"];
   const workflows: WorkflowSummary[] = [];
   const warnings: string[] = [];
 
@@ -1147,16 +1240,19 @@ async function collectBasinTables(
     { name: "waf.verdicts", tsCol: "decided_at" },
   ];
 
+  // Scope health probes to the last 2 UTC calendar days (`event_date >= sinceDate`) so
+  // Basin SQL uses Iceberg partition pruning instead of full-table scans on every refresh.
   const today = new Date().toISOString().slice(0, 10);
+  const sinceDate = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
 
   return Promise.all(
     tables.map(async ({ name, tsCol }): Promise<BasinTableHealth> => {
-      // 1. Try aggregate COUNT(*) + MAX(tsCol) first
+      // 1. Partition-pruned COUNT(*) + MAX(tsCol) over recent 24-48h window
       const agg = await runBasinSqlQuery(
         basinToken,
         accountId,
         bucketName,
-        `SELECT COUNT(*) AS cnt, MAX(${tsCol}) AS latest_ts FROM ${name}`,
+        `SELECT COUNT(*) AS cnt, MAX(${tsCol}) AS latest_ts FROM ${name} WHERE event_date >= '${sinceDate}'`,
       );
       if (agg.ok) {
         const row = agg.rows[0] ?? {};
@@ -1170,9 +1266,14 @@ async function collectBasinTables(
         };
       }
 
-      // 2. Fallback: some Basin SQL versions restrict MAX() on string timestamps — run COUNT(*) + sample probe
+      // 2. Fallback: partition-pruned COUNT(*) + sample probe
       const [cntRes, sampleRes] = await Promise.all([
-        runBasinSqlQuery(basinToken, accountId, bucketName, `SELECT COUNT(*) AS cnt FROM ${name}`),
+        runBasinSqlQuery(
+          basinToken,
+          accountId,
+          bucketName,
+          `SELECT COUNT(*) AS cnt FROM ${name} WHERE event_date >= '${sinceDate}'`,
+        ),
         runBasinSqlQuery(
           basinToken,
           accountId,
@@ -1329,7 +1430,13 @@ export async function collectAdminHealth(
     }),
   ]);
 
-  // Run all telemetry collectors in parallel (every D1 query is fail-open)
+  const opsRead = d1ReadSession(env.OPS_DB);
+  const workflowNames = [
+    env.INCIDENT_WORKFLOW_NAME?.trim() || "waf-incident-judgement",
+    env.CVE_WORKFLOW_NAME?.trim() || "waf-cve-feed-sync",
+  ];
+
+  // Run all telemetry collectors in parallel (every D1 query is fail-open and read-replica eligible)
   const [
     ingestProbe,
     judgeProbe,
@@ -1361,7 +1468,7 @@ export async function collectAdminHealth(
     probeService("waf-analyzer-ingest", env.INGEST_WORKER, env.INGEST_URL),
     probeJudgeRpc(env),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         window === "7d"
           ? `SELECT (SUBSTR(bucket_minute, 1, 13) || ':00') AS bucket_minute,
                     SUM(CASE WHEN dataset = 'firewall_events' THEN records ELSE 0 END) AS fw_records,
@@ -1402,7 +1509,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT account_id, zone_name,
                 SUM(CASE WHEN dataset = 'firewall_events' THEN records ELSE 0 END) AS fw_records,
                 SUM(CASE WHEN dataset = 'http_requests' THEN records ELSE 0 END) AS http_records,
@@ -1423,7 +1530,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT tier, model,
                 SUM(invocations) AS invocations,
                 SUM(successes) AS successes,
@@ -1446,7 +1553,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT account_id, zone_name,
                 COUNT(*) AS total_incidents,
                 SUM(CASE WHEN last_seen_ts >= ?1 THEN 1 ELSE 0 END) AS window_incidents,
@@ -1460,7 +1567,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT COALESCE(verdict, 'PENDING') AS verdict, COUNT(*) AS cnt
          FROM incidents
          GROUP BY COALESCE(verdict, 'PENDING')
@@ -1470,7 +1577,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT COALESCE(decision_source, 'pending') AS source, COUNT(*) AS cnt
          FROM incidents
          GROUP BY COALESCE(decision_source, 'pending')
@@ -1480,17 +1587,17 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1First(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT
            COUNT(*) AS total_incidents,
-           SUM(CASE WHEN status != 'decided' OR verdict IS NULL THEN 1 ELSE 0 END) AS pending_incidents
+           SUM(CASE WHEN (status = 'pending' OR verdict IS NULL) AND COALESCE(decision_source, '') != 'analyst_override' THEN 1 ELSE 0 END) AS pending_incidents
          FROM incidents`,
       ).first<{ total_incidents: number; pending_incidents: number }>(),
       "pending incidents",
       warnings,
     ),
     safeD1First(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT
            SUM(CASE WHEN ray_ctx_hit = 1 THEN 1 ELSE 0 END) AS hit_count,
            SUM(CASE WHEN ray_ctx_hit = 0 THEN 1 ELSE 0 END) AS miss_count
@@ -1501,7 +1608,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT action, details_json
          FROM analyst_audit_log
          WHERE action IN ('override_verdict', 'bulk_override_verdict')
@@ -1512,21 +1619,21 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1First(
-      env.OPS_DB.prepare(`SELECT COUNT(*) AS cnt FROM rule_override_stats`).first<{ cnt: number }>(),
+      opsRead.prepare(`SELECT COUNT(*) AS cnt FROM rule_override_stats`).first<{ cnt: number }>(),
       "rule_override_stats count",
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(`SELECT account_id, account_name FROM account_directory`).all<{
+      opsRead.prepare(`SELECT account_id, account_name FROM account_directory`).all<{
         account_id: string;
         account_name: string;
       }>(),
       "account_directory",
       warnings,
     ),
-    collectD1TableCounts(env.OPS_DB, warnings),
+    collectD1TableCounts(env, warnings),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT id, analyst_email, action, target_id, details_json, created_at
          FROM analyst_audit_log
          ORDER BY created_at DESC
@@ -1543,7 +1650,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1All(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT id, created_at, worker, stage, route, http_status, ray_id,
                 error_name, error_message, recovered, metadata_json
          FROM worker_errors
@@ -1569,7 +1676,7 @@ export async function collectAdminHealth(
       warnings,
     ),
     safeD1First(
-      env.OPS_DB.prepare(
+      opsRead.prepare(
         `SELECT COALESCE(SUM(decrypted_fail), 0) AS fail_15m
          FROM ingest_metrics_1m
          WHERE bucket_minute >= ?1`,
@@ -1592,7 +1699,7 @@ export async function collectAdminHealth(
       ? collectQueues(adminToken, env.ACCOUNT_ID)
       : Promise.resolve({ queues: [], warning: "Missing ADMIN_API_TOKEN" }),
     adminToken
-      ? collectWorkflows(adminToken, env.ACCOUNT_ID)
+      ? collectWorkflows(adminToken, env.ACCOUNT_ID, workflowNames)
       : Promise.resolve({ workflows: [], warning: "Missing ADMIN_API_TOKEN" }),
     adminToken
       ? collectR2AndPipelines(adminToken, env.ACCOUNT_ID, env.BASIN_BUCKET)
@@ -2014,7 +2121,7 @@ export async function collectAdminHealth(
       judgeProbe,
       {
         name: "waf-analyzer-admin",
-        url: "https://admin.example.com",
+        url: env.ADMIN_URL ?? "https://admin.local",
         ok: true,
         status: 200,
         latencyMs: 0,

@@ -11,8 +11,8 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete blueprint, i
 - **Zero-Sprawl Ingestion:** 2 account-scoped Logpush jobs per source account (`firewall_events` + `security_first`-filtered `http_requests`, including `log`-mode Managed WAF hits via `SecuritySources`) targeting a central streaming Workers ingestion gateway (`logpush.<domain>`) with Secrets Store Bearer auth, byte-bounded Queue batching, and per-slice D1 hot-cache deduplication.
 - **HPKE Payload Decryption:** Shared X25519 keyring (`@hpke/core` + `@hpke/dhkem-x25519` + `@hpke/chacha20poly1305`) decrypting WAF Matched Payload Logging inside the Ingestion Worker prior to Basin ingestion.
 - **Basin Lakehouse (R2 + Iceberg + Pipelines):** Four immutable Iceberg tables (`waf.firewall_events`, `waf.canary_events`, `waf.http_requests`, `waf.verdicts`) across 3 streams / 3 pipelines (with `firewall_fanout.sql` fanning out to 2 sinks) and D1 hot caches (`hot_ray_context`, `hot_canary_ips`) to eliminate per-incident Basin SQL scan costs.
-- **Account-Level Canary Rulesets:** 13 custom Wirefilter canary rules + 6 rate-limiting canary rules deployed in passive `log` mode to establish behavioral attacker signals before WAF events are judged.
-- **Calibrated Bayesian Ensemble, Two-Tier AI & FP Tuning Workbench:** 6 evidence groups (Vector-aligned WAF Attack Score, Payload Semantics, Client Authenticity / Bot / JA4, Canary Reputation, CVE/KEV Intel, and exact 7-day distinct-IP/ASN Population Consensus) plus a two-tier Workers AI judge (`@cf/cloudflare/clef` → conditional `@cf/thinkingmachines/inkling-2-small`), orchestrated via 60-minute Queue clustering, Cloudflare Workflows (with a zero-concurrency 45s HTTP enrichment wait), persistent `rule_override_stats`, auto-drafted scoped WAF Exceptions (Wirefilter / Rulesets API / Terraform), and a per-zone OWASP Paranoia Level & Threshold simulator.
+- **Account-Level Canary Rulesets:** 16 custom Wirefilter canary rules (including optional entitlement-gated IOC/Threat Intel rules that auto-fallback cleanly) + 6 rate-limiting canary rules deployed in passive `log` mode to establish behavioral attacker signals before WAF events are judged.
+- **Calibrated Bayesian Ensemble, Two-Tier AI & FP Tuning Workbench:** 6 evidence groups (Vector-aligned WAF Attack Score, Payload Semantics, Client Authenticity / Bot / JA4, Canary Reputation, CVE/KEV Intel, and exact 7-day distinct-IP/ASN Population Consensus) plus a two-tier Workers AI judge (`@cf/cloudflare/clef` → conditional `@cf/thinkingmachines/inkling-2-small`), orchestrated via 60-minute Queue clustering (with `maxConcurrency` & Workflow burst governor), Cloudflare Workflows (with native `concurrency.limit` and zero-concurrency 45s HTTP enrichment wait), D1 Global Read Replication (`withSession`), optional split `HOT_CACHE_DB` / KV health cache / Analytics Engine telemetry, persistent idempotent `rule_override_stats`, auto-drafted scoped WAF Exceptions (Wirefilter / Rulesets API / Terraform), and a per-zone OWASP Paranoia Level & Threshold simulator.
 
 ## Repository Layout
 
@@ -21,7 +21,8 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete blueprint, i
 ├── docs/
 │   └── ARCHITECTURE.md          # Complete platform architecture, math, SQL, and onboarding guide
 ├── db/
-│   └── migrations/              # D1 hot operational store migrations (0001..0008)
+│   ├── migrations/              # D1 hot operational store migrations (0001..0009)
+│   └── hot-cache-schema.sql     # Optional Level-2 split HOT_CACHE_DB schema (hot_ray_context, hot_canary_ips)
 ├── deployments/
 │   ├── schema.json              # JSON Schema for tool-agnostic deployment manifests
 │   ├── load-manifest.mjs        # Shared manifest loader read by all packages/*/cloudflare.config.ts

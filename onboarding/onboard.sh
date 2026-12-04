@@ -10,7 +10,7 @@
 #      - Registers public key per zone & attaches matched_data.public_key to
 #        Cloudflare Managed Ruleset and OWASP Core Ruleset (preserves overrides)
 #   3. Account-Level Passive Canary Rulesets (100% log-only, zero blocking)
-#      - 13 Custom Canary rules (rulesets/canary-custom-rules.json)
+#      - 16 Custom Canary rules (rulesets/canary-custom-rules.json; optional entitlement rules auto-fallback)
 #      - 6 Rate-Limit Canary rules (rulesets/canary-rate-limit-rules.json)
 #
 # Usage:
@@ -87,16 +87,27 @@ else
   echo "    [warn] Could not verify ${INGEST_URL}/healthz (continuing)"
 fi
 
-ALL_ZONES_JSON="$(cf_api GET "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50")"
-if [[ "$(echo "$ALL_ZONES_JSON" | jq -r '.success')" != "true" ]]; then
-  echo "ERROR listing zones: $(echo "$ALL_ZONES_JSON" | jq -c '.errors')" >&2
-  exit 1
-fi
+fetch_all_active_zones() {
+  local page=1 total_pages=1 combined='[]' page_json
+  while [[ "$page" -le "$total_pages" ]]; do
+    page_json="$(cf_api GET "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50&page=${page}")"
+    if [[ "$(echo "$page_json" | jq -r '.success')" != "true" ]]; then
+      echo "ERROR listing zones (page ${page}): $(echo "$page_json" | jq -c '.errors')" >&2
+      return 1
+    fi
+    combined="$(jq -cn --argjson acc "$combined" --argjson cur "$(echo "$page_json" | jq '.result // []')" '$acc + $cur')"
+    total_pages="$(echo "$page_json" | jq -r '.result_info.total_pages // 1')"
+    page=$((page + 1))
+  done
+  echo "$combined"
+}
 
-TARGET_ZONES_JSON="$(echo "$ALL_ZONES_JSON" | jq --arg allow "$ZONES" --arg excl "$EXCLUDE_ZONES" '
+ALL_ZONES_ARRAY="$(fetch_all_active_zones)"
+
+TARGET_ZONES_JSON="$(echo "$ALL_ZONES_ARRAY" | jq --arg allow "$ZONES" --arg excl "$EXCLUDE_ZONES" '
   ($allow | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $allowList |
   ($excl  | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $exclList |
-  [.result[] | select(
+  [.[] | select(
     (($allowList | length) == 0 or (.name as $n | $allowList | index($n) != null))
     and (.name as $n | $exclList | index($n) == null)
   ) | {id, name}]
@@ -119,7 +130,7 @@ HTTP_FIELDS="$(jq -c '.output_options.field_names' "${SCRIPT_DIR}/logpush/http-r
 HTTP_FIELDS_BASIC='["CacheCacheStatus","ClientASN","ClientCountry","ClientIP","ClientRequestHost","ClientRequestMethod","ClientRequestPath","ClientRequestURI","ClientRequestUserAgent","EdgeEndTimestamp","EdgeResponseStatus","EdgeStartTimestamp","OriginResponseStatus","RayID","SecurityAction","SecurityActions","SecurityRuleID","SecurityRuleIDs","SecuritySources","ZoneName"]'
 
 HTTP_FILTER_FULL="$(jq -r '.filter' "${SCRIPT_DIR}/logpush/http-requests-security.json")"
-HTTP_FILTER_BASIC='{"where":{"or":[{"key":"SecurityAction","operator":"!eq","value":""},{"key":"EdgeResponseStatus","operator":"geq","value":400}]}}'
+HTTP_FILTER_BASIC='{"where":{"or":[{"key":"SecurityAction","operator":"!eq","value":""},{"key":"SecuritySources","operator":"contains","value":"firewallManaged"},{"key":"SecuritySources","operator":"contains","value":"waf"},{"key":"EdgeResponseStatus","operator":"geq","value":400}]}}'
 
 create_logpush_job() {
   local scope_path="$1" name="$2" dataset="$3" dest="$4" fields_json="$5" filter_str="${6:-}"

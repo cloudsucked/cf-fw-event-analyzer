@@ -30,6 +30,28 @@ export default defineConfig({
         id: m.d1DatabaseId,
         name: m.d1DatabaseName,
       }),
+      ...(m.hotCacheD1DatabaseId
+        ? {
+            HOT_CACHE_DB: bindings.d1({
+              id: m.hotCacheD1DatabaseId,
+              name: m.hotCacheD1DatabaseName ?? `${m.d1DatabaseName}-hot-cache`,
+            }),
+          }
+        : {}),
+      ...(m.adminCacheKvId
+        ? {
+            ADMIN_CACHE: bindings.kv({
+              id: m.adminCacheKvId,
+            }),
+          }
+        : {}),
+      ...(m.analyticsEngineDataset
+        ? {
+            TELEMETRY_AE: bindings.analyticsEngineDataset({
+              name: m.analyticsEngineDataset,
+            }),
+          }
+        : {}),
       JUDGE_ENGINE: bindings.worker({
         worker: "waf-analyzer-judge",
       }),
@@ -50,13 +72,21 @@ export default defineConfig({
       }),
       ACCESS_TEAM_DOMAIN: bindings.text(m.accessTeamDomain),
       ACCESS_AUD: bindings.text(m.adminAccessAud),
+      ...(m.allowedEmailDomain
+        ? {
+            ALLOWED_EMAIL_DOMAIN: bindings.text(m.allowedEmailDomain),
+          }
+        : {}),
       ACCOUNT_ID: bindings.text(m.accountId),
       D1_DATABASE_ID: bindings.text(m.d1DatabaseId),
       BASIN_BUCKET: bindings.text(m.r2Bucket),
       HPKE_PUBLIC_KEY: bindings.text(m.hpkePublicKey),
       INGEST_URL: bindings.text(`https://${m.ingestHost}`),
       ANALYST_URL: bindings.text(`https://${m.dashboardHost}`),
+      ADMIN_URL: bindings.text(`https://${m.adminHost}`),
       CALCULATOR_URL: bindings.text(`https://${m.calculatorHost}`),
+      INCIDENT_WORKFLOW_NAME: bindings.text(m.incidentWorkflowName),
+      CVE_WORKFLOW_NAME: bindings.text(m.cveWorkflowName),
     },
   },
 });

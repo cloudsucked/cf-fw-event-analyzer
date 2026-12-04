@@ -1,13 +1,36 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { type TriageEventItem, type TriageQueueMessage, recordWorkerError } from "@firewall-analyzer/shared";
+import {
+  type TriageEventItem,
+  type TriageQueueMessage,
+  d1ReadSession,
+  recordWorkerError,
+} from "@firewall-analyzer/shared";
 import { clusterTriageEvents, upsertClustersAndBaseline } from "./cluster";
 import type { JudgeEnv } from "./env";
 
 export { IncidentJudgementWorkflow } from "./workflows/incident-judgement";
 export { CVEFeedSyncWorkflow } from "./workflows/cve-feed-sync";
 
+const DEFAULT_MAX_WORKFLOWS_PER_BATCH = 100;
+const DEFAULT_RECONCILE_LIMIT = 250;
+
 export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
-  private async spawnJudgementWorkflows(incidentIds: string[]): Promise<number> {
+  private getQueueRouteLabel(): string {
+    return `queue:${this.env.TRIAGE_QUEUE_NAME ?? "waf-triage-queue"}`;
+  }
+
+  private getMaxWorkflowsPerBatch(): number {
+    const parsed = Number(this.env.MAX_WORKFLOWS_PER_BATCH);
+    if (Number.isFinite(parsed) && parsed >= 10) {
+      return Math.min(500, Math.round(parsed));
+    }
+    return DEFAULT_MAX_WORKFLOWS_PER_BATCH;
+  }
+
+  private async spawnJudgementWorkflows(
+    incidentIds: string[],
+    routeLabel = this.getQueueRouteLabel(),
+  ): Promise<number> {
     if (incidentIds.length === 0) return 0;
     const spawned: string[] = [];
 
@@ -22,6 +45,13 @@ export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
         );
         spawned.push(...slice);
       } catch (batchErr) {
+        const batchMsg = String(batchErr);
+        // If we hit Cloudflare Workflows' 100/sec creation rate limit (HTTP 429), stop spawning
+        // in this invocation and let the */5 reconciler drain remaining pending rows cleanly.
+        if (batchMsg.includes("429") || batchMsg.toLowerCase().includes("rate limit")) {
+          console.warn("Workflow creation rate-limited (429); deferring remainder to reconciler:", batchErr);
+          break;
+        }
         console.warn("createBatch failed; falling back to per-instance create:", batchErr);
         for (const incidentId of slice) {
           try {
@@ -34,12 +64,15 @@ export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
             const msg = String(singleErr);
             if (msg.includes("already exists") || msg.includes("409")) {
               spawned.push(incidentId);
+            } else if (msg.includes("429") || msg.toLowerCase().includes("rate limit")) {
+              console.warn("Workflow single create rate-limited (429); deferring remainder.");
+              break;
             } else {
               console.error("Failed spawning workflow for", incidentId, singleErr);
               await recordWorkerError(this.env.OPS_DB, {
                 worker: "waf-analyzer-judge",
                 stage: "spawn_judgement_workflow",
-                route: "queue:waf-triage-queue-demo",
+                route: routeLabel,
                 error: singleErr,
                 recovered: false,
                 metadata: { incidentId },
@@ -62,9 +95,9 @@ export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
   }
 
   /**
-   * Queue consumer for `waf-triage-queue-demo`.
-   * Clusters incoming Managed WAF events into 60-minute buckets, updates D1 incidents
-   * and population baselines, and spawns IncidentJudgementWorkflow for pending clusters.
+   * Queue consumer for the configured triage queue.
+   * Clusters incoming Managed WAF events into 60-minute buckets, updates D1 incidents,
+   * and spawns IncidentJudgementWorkflow for pending clusters under a burst governor.
    */
   async queue(batch: MessageBatch<TriageQueueMessage>): Promise<void> {
     const allEvents: TriageEventItem[] = [];
@@ -81,33 +114,47 @@ export default class JudgeEngineWorker extends WorkerEntrypoint<JudgeEnv> {
 
     const clusters = await clusterTriageEvents(allEvents);
     const pendingIncidentIds = await upsertClustersAndBaseline(this.env.OPS_DB, clusters);
-    await this.spawnJudgementWorkflows(pendingIncidentIds);
+
+    // Burst governor: cap inline workflow creation per batch so mass-scan storms stay safely
+    // below Cloudflare Workflows' 100/sec creation rate limit; excess stays pending for reconciler.
+    const cap = this.getMaxWorkflowsPerBatch();
+    const toSpawn = pendingIncidentIds.slice(0, cap);
+    if (pendingIncidentIds.length > cap) {
+      console.warn(
+        `waf-analyzer-judge burst governor capped batch spawn at ${cap}/${pendingIncidentIds.length}; remainder deferred to reconciler`,
+      );
+    }
+
+    await this.spawnJudgementWorkflows(toSpawn, this.getQueueRouteLabel());
     batch.ackAll();
   }
 
   /**
    * Periodic reconciler (every 5m) ensuring any pending incident without a Workflow instance
-   * (e.g. after transient createBatch error) is guaranteed to be adjudicated.
+   * (e.g. deferred by the burst governor or after a transient createBatch error) is adjudicated.
    */
   async scheduled(_controller: ScheduledController): Promise<void> {
-    await this.reconcilePendingIncidents();
+    await this.reconcilePendingIncidents(DEFAULT_RECONCILE_LIMIT);
   }
 
-  async reconcilePendingIncidents(limit = 50): Promise<{ spawned: number }> {
-    const res = await this.env.OPS_DB.prepare(
-      `SELECT incident_id FROM incidents
-       WHERE status = 'pending' AND workflow_instance_id IS NULL
-       ORDER BY last_seen_ts DESC LIMIT ?1`,
-    )
-      .bind(limit)
+  async reconcilePendingIncidents(limit = DEFAULT_RECONCILE_LIMIT): Promise<{ spawned: number }> {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
+    const reader = d1ReadSession(this.env.OPS_DB);
+    const res = await reader
+      .prepare(
+        `SELECT incident_id FROM incidents
+         WHERE status = 'pending' AND workflow_instance_id IS NULL
+         ORDER BY last_seen_ts DESC LIMIT ?1`,
+      )
+      .bind(safeLimit)
       .all<{ incident_id: string }>();
     const ids = (res.results ?? []).map((r) => r.incident_id);
-    const spawned = await this.spawnJudgementWorkflows(ids);
+    const spawned = await this.spawnJudgementWorkflows(ids, "cron:reconcile-pending");
     return { spawned };
   }
 
   /**
-   * Workers RPC entrypoint for Phase 3 Dashboard to force re-evaluation of an incident.
+   * Workers RPC entrypoint for Dashboard to force re-evaluation of an incident.
    */
   async rejudgeIncident(incidentId: string, forceAi = false): Promise<{ workflowId: string }> {
     const workflowId = `${incidentId}_re_${Date.now()}`;

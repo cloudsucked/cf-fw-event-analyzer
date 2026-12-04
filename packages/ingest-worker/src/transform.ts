@@ -107,24 +107,82 @@ export function shouldEnqueueForTriage(row: BasinFirewallEventRow): boolean {
   return true;
 }
 
+export interface OwaspUploadState {
+  subrulesByRay: Map<string, OwaspRuleContribution[]>;
+  totalsByRay: Map<string, { score: number | null; threshold: number | null }>;
+  seenTerminalRays: Set<string>;
+  deferredScoreItems: Map<string, TriageEventItem[]>;
+}
+
+export function createOwaspUploadState(): OwaspUploadState {
+  return {
+    subrulesByRay: new Map(),
+    totalsByRay: new Map(),
+    seenTerminalRays: new Set(),
+    deferredScoreItems: new Map(),
+  };
+}
+
+/**
+ * Flushes any deferred OWASP `action="score"` items whose RayID never received
+ * a terminal 949110 event across all slices of an upload.
+ */
+export function flushDeferredOwaspTriageItems(state: OwaspUploadState): TriageEventItem[] {
+  const out: TriageEventItem[] = [];
+  for (const [rayKey, items] of state.deferredScoreItems.entries()) {
+    if (state.seenTerminalRays.has(rayKey)) continue;
+    const subrules = state.subrulesByRay.get(rayKey);
+    const totals = state.totalsByRay.get(rayKey);
+    for (const item of items) {
+      if (subrules && subrules.length > 0 && !item.owasp_subrules) {
+        item.owasp_subrules = subrules;
+      }
+      if (totals) {
+        item.owasp_score = item.owasp_score ?? totals.score;
+        item.owasp_threshold = item.owasp_threshold ?? totals.threshold;
+      }
+      out.push(item);
+    }
+  }
+  state.deferredScoreItems.clear();
+  return out;
+}
+
+export interface TransformFirewallOptions {
+  /** Shared per-upload OWASP state for folding score sub-rules across slice boundaries */
+  owaspState?: OwaspUploadState;
+  /** Shared per-upload ciphertext->plaintext cache to avoid repeated pure-JS ChaCha20 work */
+  decryptCache?: Map<string, string | null>;
+  /** Hard cap on unique HPKE decryptions per slice to protect Worker CPU budget (default: 400) */
+  maxDecrypts?: number;
+}
+
 export async function transformFirewallBatch(
   events: RawFirewallEvent[],
   accountIdFallback: string,
   decryptor: HpkeDecryptor | null,
+  options?: TransformFirewallOptions,
 ): Promise<{
   basinRows: BasinFirewallEventRow[];
   canaryRollups: CanaryRollupItem[];
   triageItems: TriageEventItem[];
   decryptedCount: number;
   decryptFailedCount: number;
+  decryptSkippedCount: number;
 }> {
   const basinRows: BasinFirewallEventRow[] = [];
   const canaryMap = new Map<string, CanaryRollupItem>();
   const rawTriageItems: TriageEventItem[] = [];
-  const owaspSubrulesByRay = new Map<string, OwaspRuleContribution[]>();
-  const owaspTotalsByRay = new Map<string, { score: number | null; threshold: number | null }>();
+  const owaspState = options?.owaspState;
+  const owaspSubrulesByRay = owaspState?.subrulesByRay ?? new Map<string, OwaspRuleContribution[]>();
+  const owaspTotalsByRay =
+    owaspState?.totalsByRay ?? new Map<string, { score: number | null; threshold: number | null }>();
+  const decryptCache = options?.decryptCache ?? new Map<string, string | null>();
+  const maxDecrypts = options?.maxDecrypts ?? 400;
+  let uniqueDecryptsPerformed = 0;
   let decryptedCount = 0;
   let decryptFailedCount = 0;
+  let decryptSkippedCount = 0;
 
   for (const raw of events) {
     const rayId = asOptionalString(raw.RayID);
@@ -149,7 +207,7 @@ export async function transformFirewallBatch(
     const description = asOptionalString(raw.Description);
     const canary = parseCanaryRef(ref) ?? parseCanaryRef(description);
 
-    // Extract Metadata & decrypt HPKE matched payload if present
+    // Extract Metadata & decrypt HPKE matched payload if present (deduped & CPU-bounded)
     const meta = raw.Metadata && typeof raw.Metadata === "object" ? raw.Metadata : undefined;
     const rulesetId =
       asOptionalString(raw.RulesetID) ??
@@ -161,9 +219,21 @@ export async function transformFirewallBatch(
 
     let decrypted: string | null = null;
     if (encryptedPayload && decryptor) {
-      decrypted = await decryptor.decrypt(encryptedPayload);
-      if (decrypted !== null) decryptedCount++;
-      else decryptFailedCount++;
+      if (decryptCache.has(encryptedPayload)) {
+        decrypted = decryptCache.get(encryptedPayload) ?? null;
+        if (decrypted !== null) decryptedCount++;
+        else decryptFailedCount++;
+      } else if (uniqueDecryptsPerformed < maxDecrypts) {
+        uniqueDecryptsPerformed++;
+        decrypted = await decryptor.decrypt(encryptedPayload);
+        if (decryptCache.size < 500) {
+          decryptCache.set(encryptedPayload, decrypted);
+        }
+        if (decrypted !== null) decryptedCount++;
+        else decryptFailedCount++;
+      } else {
+        decryptSkippedCount++;
+      }
     } else if (encryptedPayload) {
       decryptFailedCount++;
     }
@@ -401,11 +471,14 @@ export async function transformFirewallBatch(
   }
 
   // Collapse per-RayID OWASP `score` sub-rules onto their terminal OWASP event (949110)
-  // so an OWASP request produces one verdict with full additive PL1-PL4 sub-rule breakdown.
-  const raysWithOwaspTerminal = new Set<string>();
+  // across slice boundaries when `owaspState` is provided, so an OWASP request produces
+  // one verdict with full additive PL1-PL4 sub-rule breakdown even across 1,000-row slice splits.
+  const raysWithOwaspTerminal = owaspState?.seenTerminalRays ?? new Set<string>();
   for (const item of rawTriageItems) {
     if (item.rule_id === OWASP_INBOUND_ANOMALY_RULE_ID) {
-      raysWithOwaspTerminal.add(`${item.account_id}|${item.zone_name}|${item.ray_id}`);
+      const rayKey = `${item.account_id}|${item.zone_name}|${item.ray_id}`;
+      raysWithOwaspTerminal.add(rayKey);
+      owaspState?.deferredScoreItems.delete(rayKey);
     }
   }
 
@@ -417,6 +490,16 @@ export async function transformFirewallBatch(
       item.rule_id !== OWASP_INBOUND_ANOMALY_RULE_ID;
 
     if (isScoreSubrule && raysWithOwaspTerminal.has(rayKey)) {
+      continue;
+    }
+
+    if (isScoreSubrule && owaspState) {
+      // Hold `score` sub-rule until upload completes in case terminal 949110 lands in a later slice
+      if (owaspState.deferredScoreItems.size < 1000 || owaspState.deferredScoreItems.has(rayKey)) {
+        const list = owaspState.deferredScoreItems.get(rayKey);
+        if (list) list.push(item);
+        else owaspState.deferredScoreItems.set(rayKey, [item]);
+      }
       continue;
     }
 
@@ -444,6 +527,33 @@ export async function transformFirewallBatch(
     triageItems,
     decryptedCount,
     decryptFailedCount,
+    decryptSkippedCount,
+  };
+}
+
+function mergeHotRayContext(prev: HotRayContextItem, next: HotRayContextItem): HotRayContextItem {
+  return {
+    ray_id: next.ray_id || prev.ray_id,
+    dedup_key: next.dedup_key || prev.dedup_key,
+    account_id: next.account_id || prev.account_id,
+    zone_name: next.zone_name || prev.zone_name,
+    rule_id: next.rule_id || prev.rule_id,
+    client_ip: next.client_ip || prev.client_ip,
+    event_ts: next.event_ts >= prev.event_ts ? next.event_ts : prev.event_ts,
+    bot_score: next.bot_score ?? prev.bot_score,
+    bot_score_src: next.bot_score_src ?? prev.bot_score_src,
+    bot_detection_ids_json: next.bot_detection_ids_json ?? prev.bot_detection_ids_json,
+    bot_detection_tags_json: next.bot_detection_tags_json ?? prev.bot_detection_tags_json,
+    bot_tags_json: next.bot_tags_json ?? prev.bot_tags_json,
+    verified_bot_category: next.verified_bot_category ?? prev.verified_bot_category,
+    ja3_hash: next.ja3_hash ?? prev.ja3_hash,
+    ja4: next.ja4 ?? prev.ja4,
+    ja4_signals_json: next.ja4_signals_json ?? prev.ja4_signals_json,
+    js_detection_passed: next.js_detection_passed ?? prev.js_detection_passed,
+    mtls_status: next.mtls_status ?? prev.mtls_status,
+    waf_attack_score: next.waf_attack_score ?? prev.waf_attack_score,
+    edge_response_status: next.edge_response_status ?? prev.edge_response_status,
+    origin_response_status: next.origin_response_status ?? prev.origin_response_status,
   };
 }
 
@@ -455,7 +565,8 @@ export function transformHttpRequestsBatch(
   hotRayContexts: HotRayContextItem[];
 } {
   const basinRows: BasinHttpRequestRow[] = [];
-  // Deduplicate security-tagged http_requests in-batch by (account_id, zone_name, rule_id, client_ip)
+  // Keep exact `ray_id` rows for Managed WAF hits (so RayID lookup never misses), while
+  // deduplicating non-managed security hits by `dedupKey` with non-clobbering signal merge.
   const dedupHotRays = new Map<string, HotRayContextItem>();
 
   for (const raw of events) {
@@ -531,15 +642,20 @@ export function transformHttpRequestsBatch(
 
     // Cache in D1 hot_ray_context if any security rule fired (terminating OR non-terminating log mode)
     const primaryRuleId = securityRuleId ?? (securityRuleIds && securityRuleIds[0]) ?? null;
+    const hasManagedWafSource = Boolean(
+      securitySources?.some((s) => isManagedWafSource(s)),
+    );
     const isSecurityTagged =
       primaryRuleId !== null ||
+      hasManagedWafSource ||
       (securityAction !== null && securityAction !== "") ||
       (row.waf_attack_score !== null && row.waf_attack_score !== undefined && row.waf_attack_score > 0 && row.waf_attack_score <= 50);
 
     if (isSecurityTagged) {
       const ruleKey = primaryRuleId ?? (securityAction ? `action:${securityAction}` : "waf_score");
       const dedupKey = `${accountId}|${zoneName}|${ruleKey}|${clientIp}`;
-      dedupHotRays.set(dedupKey, {
+      const mapKey = hasManagedWafSource ? `ray:${rayId}` : `dedup:${dedupKey}`;
+      const candidate: HotRayContextItem = {
         ray_id: rayId,
         dedup_key: dedupKey,
         account_id: accountId,
@@ -561,7 +677,9 @@ export function transformHttpRequestsBatch(
         waf_attack_score: row.waf_attack_score ?? null,
         edge_response_status: row.edge_response_status ?? null,
         origin_response_status: row.origin_response_status ?? null,
-      });
+      };
+      const prev = dedupHotRays.get(mapKey);
+      dedupHotRays.set(mapKey, prev ? mergeHotRayContext(prev, candidate) : candidate);
     }
   }
 

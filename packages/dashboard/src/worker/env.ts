@@ -14,6 +14,8 @@ export interface JudgeEngineRpc {
 
 export interface DashboardEnv {
   OPS_DB: D1Database;
+  /** Optional Level-2 dedicated hot-cache D1 database (`hot_ray_context`, `hot_canary_ips`). Falls back to `OPS_DB`. */
+  HOT_CACHE_DB?: D1Database;
   VERDICTS_STREAM: PipelineStreamBinding;
   JUDGE_ENGINE: JudgeEngineRpc;
   BASIN_SQL_TOKEN: SecretStoreBinding;

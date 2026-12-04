@@ -23,7 +23,6 @@ const QUEUE_EVENTS_PER_MSG = 40;
 const VERDICT_ROW_BYTES = 700;
 const WORKFLOW_STATE_KB = 12;
 const D1_HOT_RETENTION_DAYS = 7; // Long-term history lives in Basin waf.verdicts; D1 holds 7d hot ops window
-const ROLLUP_QUERIES_PER_MONTH = DAYS_PER_MONTH * 24 * 4; // every 15 minutes = 2,880
 const AI_INPUT_TOKENS_PER_EVAL = 900;
 const AI_OUTPUT_TOKENS_PER_EVAL = 220;
 
@@ -119,12 +118,11 @@ function resolveVolumes(input: CalculatorInput): DerivedVolumes {
   let populationAndRayQueries = 0;
   let populationAndRayScannedGb = 0;
   if (input.enableD1PopulationRollup) {
-    // 2,880 15-min incremental rollups + 2% cache-miss fallback RayID lookups
-    const rollupSliceGb = Math.max(minScan, monthlyCompressedHttpGb / ROLLUP_QUERIES_PER_MONTH);
+    // D1-native 7-day indexed population lookups + Hot RayID cache: 0 Basin SQL rollup cron scans,
+    // only ~2% cache-miss fallback RayID lookups billed at the 10 MB Basin SQL floor.
     const cacheMissQueries = monthlyWorkflows * 0.02;
-    populationAndRayQueries = ROLLUP_QUERIES_PER_MONTH + cacheMissQueries;
-    populationAndRayScannedGb =
-      ROLLUP_QUERIES_PER_MONTH * rollupSliceGb + cacheMissQueries * minScan;
+    populationAndRayQueries = cacheMissQueries;
+    populationAndRayScannedGb = cacheMissQueries * minScan;
   } else {
     // Naive mode: every Workflow runs a 24h zone population scan + 5-min RayID scan
     const pruned24hScanGb = Math.max(
@@ -427,12 +425,12 @@ function calculateCoreLineItems(
   });
 
   // 9. D1 Operational DB (7d hot window: 1 incident + 6 base judge votes + AI vote + deduped hot caches)
-  // Incident coalescing runs directly in the Queue consumer via 60-minute bucketed D1 upserts (no Durable Objects).
+  // Incident coalescing runs directly in the Queue consumer via 60-minute bucketed D1 upserts (no Durable Objects),
+  // and 7-day population baselines are queried directly from indexed `incidents` (zero separate rollup writes).
   const incidentWrites = v.monthlyWorkflows * (7 + aiRatio);
   const hotRayWrites = input.enableD1PopulationRollup ? v.monthlyWorkflows * 1.5 : 0;
   const hotCanaryWrites = input.enableD1HotCanaryCache ? v.monthlyCanaryEvents * 0.1 : 0;
-  const rollupWrites = input.enableD1PopulationRollup ? ROLLUP_QUERIES_PER_MONTH * 120 : 0;
-  const totalD1Writes = incidentWrites + hotRayWrites + hotCanaryWrites + rollupWrites;
+  const totalD1Writes = incidentWrites + hotRayWrites + hotCanaryWrites;
   const totalD1Reads = v.monthlyWorkflows * 25 + dashboardApiReqs * 200;
 
   const billableD1Writes = Math.max(0, totalD1Writes - CLOUDFLARE_RATES.d1.includedRowsWritten);
@@ -659,12 +657,15 @@ export function computeOptimizationDeltas(rawInput: CalculatorInput): Optimizati
 
   const aiDisabled = input.workersAiModel === "disabled";
   const isLightweightAi =
-    input.workersAiModel === "gemma-4-26b" || input.workersAiModel === "qwen3-30b";
+    input.workersAiModel === "clef-inkling-2tier" ||
+    input.workersAiModel === "clef-only" ||
+    input.workersAiModel === "gemma-4-26b" ||
+    input.workersAiModel === "qwen3-30b";
   const gemmaSavings = aiDisabled
     ? 0
     : isLightweightAi
       ? evalTotal({ workersAiModel: "llama-3.3-70b" }) - currentTotal
-      : currentTotal - evalTotal({ workersAiModel: "gemma-4-26b" });
+      : currentTotal - evalTotal({ workersAiModel: "clef-inkling-2tier" });
 
   return [
     {
@@ -676,7 +677,7 @@ export function computeOptimizationDeltas(rawInput: CalculatorInput): Optimizati
     },
     {
       id: "d1_rollup",
-      label: "D1 15-Min Population Rollup & Hot RayID Cache",
+      label: "D1-Native 7d Population Index & Hot RayID Cache",
       enabled: input.enableD1PopulationRollup,
       monthlySavingsUsd: rollupSavings,
       applicable: true,
@@ -697,7 +698,7 @@ export function computeOptimizationDeltas(rawInput: CalculatorInput): Optimizati
     },
     {
       id: "gemma_ai",
-      label: "Gemma 4 26B / Qwen3 30B (vs Llama 3.3 70B)",
+      label: "Two-Tier Clef + Inkling / Lightweight AI (vs Llama 3.3 70B)",
       enabled: isLightweightAi,
       monthlySavingsUsd: gemmaSavings,
       applicable: !aiDisabled,
@@ -730,7 +731,7 @@ export function generateScaleCurve(
       useLogpushSqlTransformer: false,
       enableD1PopulationRollup: true,
       enableD1HotCanaryCache: true,
-      workersAiModel: "gemma-4-26b",
+      workersAiModel: "clef-inkling-2tier",
     });
 
     return {

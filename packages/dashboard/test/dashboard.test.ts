@@ -6,7 +6,7 @@ import {
   type CollapsibleIncidentRow,
 } from "../src/worker/collapse";
 import { validateAndNormalizeBasinSql } from "../src/worker/sql-guard";
-import worker from "../src/worker/index";
+import worker, { recordPersistentOverrideStats } from "../src/worker/index";
 import type { DashboardEnv } from "../src/worker/env";
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -174,6 +174,72 @@ describe("Basin SQL Guardrails", () => {
     expect(validateAndNormalizeBasinSql("EXPLAIN DELETE FROM waf.firewall_events").ok).toBe(false);
     expect(validateAndNormalizeBasinSql("SHOW TABLES IN waf").ok).toBe(true);
     expect(validateAndNormalizeBasinSql("DESCRIBE waf.firewall_events").ok).toBe(true);
+  });
+
+  it("blocks string-literal and SELECT-list bypasses of the required WHERE time predicate", () => {
+    // Spoofed inside a single-quoted string literal
+    expect(
+      validateAndNormalizeBasinSql(
+        "SELECT 'WHERE event_date = 2026-11-26' AS fake FROM waf.firewall_events",
+      ).ok,
+    ).toBe(false);
+
+    // Mentioned in SELECT list without a WHERE clause
+    expect(
+      validateAndNormalizeBasinSql("SELECT event_date, ray_id FROM waf.firewall_events").ok,
+    ).toBe(false);
+
+    // Valid WHERE predicate after a string literal containing quotes still passes
+    const valid = validateAndNormalizeBasinSql(
+      "SELECT 'it''s ok' AS note, ray_id FROM waf.firewall_events WHERE zone_name = 'app.example.com' AND event_date >= '2026-11-26'",
+    );
+    expect(valid.ok).toBe(true);
+  });
+});
+
+describe("Idempotent rule_override_stats calibration", () => {
+  it("skips duplicate deltas on repeated overrides and swaps tp/fp cleanly on verdict flip", async () => {
+    const batches: Array<Array<{ sql: string; args: unknown[] }>> = [];
+    const mockDb = {
+      prepare: vi.fn((sql: string) => ({
+        bind: vi.fn((...args: unknown[]) => ({ sql, args })),
+      })),
+      batch: vi.fn(async (stmts: Array<{ sql: string; args: unknown[] }>) => {
+        batches.push(stmts);
+        return [];
+      }),
+    } as unknown as D1Database;
+
+    const baseRow = {
+      rule_id: "rule-xss",
+      zone_name: "app.example.com",
+      path_template: "/comments",
+    };
+
+    // 1. Repeated identical override (TRUE_POSITIVE -> TRUE_POSITIVE) => 0 statements written
+    await recordPersistentOverrideStats(
+      mockDb,
+      [{ ...baseRow, decision_source: "analyst_override", verdict: "TRUE_POSITIVE" }],
+      "TRUE_POSITIVE",
+      "2026-12-04T00:00:00Z",
+    );
+    expect(batches).toHaveLength(0);
+
+    // 2. Flipping an existing analyst override (TRUE_POSITIVE -> FALSE_POSITIVE) => tpDelta=-1, fpDelta=+1 across 3 scopes
+    await recordPersistentOverrideStats(
+      mockDb,
+      [{ ...baseRow, decision_source: "analyst_override", verdict: "TRUE_POSITIVE" }],
+      "FALSE_POSITIVE",
+      "2026-12-04T00:01:00Z",
+    );
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(3);
+    for (const stmt of batches[0]) {
+      expect(stmt.sql).toContain("MAX(0, rule_override_stats.tp_count + ?6)");
+      expect(stmt.sql).toContain("MAX(0, rule_override_stats.fp_count + ?7)");
+      expect(stmt.args[5]).toBe(-1); // tpDelta
+      expect(stmt.args[6]).toBe(1); // fpDelta
+    }
   });
 });
 

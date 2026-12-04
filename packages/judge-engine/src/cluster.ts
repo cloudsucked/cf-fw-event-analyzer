@@ -4,6 +4,7 @@ import {
   type OwaspRuleContribution,
   type TriageEventItem,
   computeOwaspBreakdown,
+  d1ReadSession,
   resolveManagedRulesetName,
 } from "@firewall-analyzer/shared";
 
@@ -238,12 +239,13 @@ async function loadCatalogRules(
   const unique = Array.from(new Set(ruleIds.filter((id) => Boolean(id) && id !== "unknown")));
   const map = new Map<string, CatalogRuleRow>();
   if (unique.length === 0) return map;
+  const reader = d1ReadSession(db);
 
   for (let i = 0; i < unique.length; i += 40) {
     const slice = unique.slice(i, i + 40);
     const placeholders = slice.map((_, idx) => `?${idx + 1}`).join(", ");
     try {
-      const res = await db
+      const res = await reader
         .prepare(
           `SELECT rule_id, ruleset_id, ruleset_name, description, paranoia_level, owasp_increment
            FROM managed_rule_catalog WHERE rule_id IN (${placeholders})`,
@@ -263,7 +265,9 @@ async function loadCatalogRules(
 
 /**
  * Upserts clustered incidents into D1 `incidents` (enriched with managed ruleset identity
- * and additive OWASP paranoia-level breakdown) and updates rolling `population_baseline`.
+ * and additive OWASP paranoia-level breakdown). 7-day population baselines are computed
+ * directly from indexed `incidents` rows during adjudication (avoiding dead write amplification
+ * into the legacy `population_baseline` table).
  * Returns the list of newly created incident IDs that need Workflow adjudication.
  */
 export async function upsertClustersAndBaseline(
@@ -272,7 +276,6 @@ export async function upsertClustersAndBaseline(
 ): Promise<string[]> {
   if (clusters.length === 0) return [];
   const expiresAt = Math.floor(Date.now() / 1000) + INCIDENT_TTL_SECONDS;
-  const nowIso = new Date().toISOString();
 
   // Resolve all primary + OWASP sub-rule IDs against D1 managed_rule_catalog in one pass
   const allRuleIds: string[] = [];
@@ -326,73 +329,10 @@ export async function upsertClustersAndBaseline(
       expires_at = excluded.expires_at
   `);
 
-  // Aggregate population baseline updates by (account, zone, rule, path_template, window_day)
-  const popMap = new Map<
-    string,
-    { accountId: string; zoneName: string; ruleId: string; pathTemplate: string; windowDay: string; count: number; ips: Set<string> }
-  >();
-  for (const c of clusters) {
-    const k = `${c.sample.account_id}|${c.sample.zone_name}|${c.sample.rule_id}|${c.sample.path_template}|${c.windowDay}`;
-    const existing = popMap.get(k);
-    if (existing) {
-      existing.count += c.eventCount;
-      existing.ips.add(c.sample.client_ip);
-    } else {
-      popMap.set(k, {
-        accountId: c.sample.account_id,
-        zoneName: c.sample.zone_name,
-        ruleId: c.sample.rule_id,
-        pathTemplate: c.sample.path_template,
-        windowDay: c.windowDay,
-        count: c.eventCount,
-        ips: new Set([c.sample.client_ip]),
-      });
-    }
-  }
-
-  const upsertPopStmt = db.prepare(`
-    INSERT INTO population_baseline (
-      account_id, zone_name, rule_id, path_template, window_day,
-      event_count, distinct_ip_count, sample_ips_json, updated_at
-    ) VALUES (
-      ?1, ?2, ?3, ?4, ?5,
-      ?6,
-      MAX(
-        ?7,
-        COALESCE(
-          (SELECT COUNT(DISTINCT client_ip)
-           FROM incidents
-           WHERE account_id = ?1
-             AND zone_name = ?2
-             AND rule_id = ?3
-             AND path_template = ?4
-             AND substr(first_seen_ts, 1, 10) = ?5),
-          ?7
-        )
-      ),
-      ?8, ?9
-    )
-    ON CONFLICT(account_id, zone_name, rule_id, path_template, window_day) DO UPDATE SET
-      event_count = population_baseline.event_count + excluded.event_count,
-      distinct_ip_count = MAX(
-        1,
-        COALESCE(
-          (SELECT COUNT(DISTINCT client_ip)
-           FROM incidents
-           WHERE account_id = excluded.account_id
-             AND zone_name = excluded.zone_name
-             AND rule_id = excluded.rule_id
-             AND path_template = excluded.path_template
-             AND substr(first_seen_ts, 1, 10) = excluded.window_day),
-          population_baseline.distinct_ip_count
-        )
-      ),
-      updated_at = excluded.updated_at
-  `);
-
   const incidentStmts: D1PreparedStatement[] = [];
   for (const c of clusters) {
     const s = c.sample;
+    const canonicalPath = normalizeClusterPath(s.path_template);
     const catEntry = catalog.get(s.rule_id);
     const fallbackRs = resolveManagedRulesetName(s.ruleset_id, s.rule_id, s.description);
     const rulesetId = catEntry?.ruleset_id ?? fallbackRs.rulesetId ?? s.ruleset_id ?? null;
@@ -443,7 +383,7 @@ export async function upsertClustersAndBaseline(
         s.description ?? catEntry?.description ?? null,
         s.action,
         s.source,
-        s.path_template,
+        canonicalPath,
         s.path ?? null,
         s.method ?? null,
         s.host ?? null,
@@ -475,30 +415,8 @@ export async function upsertClustersAndBaseline(
     );
   }
 
-  // Write incidents first so population_baseline's exact COUNT(DISTINCT client_ip) sees this batch
   for (let i = 0; i < incidentStmts.length; i += 50) {
     await db.batch(incidentStmts.slice(i, i + 50));
-  }
-
-  const popStmts: D1PreparedStatement[] = [];
-  for (const p of popMap.values()) {
-    popStmts.push(
-      upsertPopStmt.bind(
-        p.accountId,
-        p.zoneName,
-        p.ruleId,
-        p.pathTemplate,
-        p.windowDay,
-        p.count,
-        p.ips.size,
-        JSON.stringify(Array.from(p.ips).slice(0, 10)),
-        nowIso,
-      ),
-    );
-  }
-
-  for (let i = 0; i < popStmts.length; i += 50) {
-    await db.batch(popStmts.slice(i, i + 50));
   }
 
   // Return all clusters in this batch that still need a workflow spawned (status='pending' & no workflow_instance_id)

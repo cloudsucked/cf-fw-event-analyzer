@@ -29,6 +29,14 @@ export default defineConfig({
         id: m.d1DatabaseId,
         name: m.d1DatabaseName,
       }),
+      ...(m.hotCacheD1DatabaseId
+        ? {
+            HOT_CACHE_DB: bindings.d1({
+              id: m.hotCacheD1DatabaseId,
+              name: m.hotCacheD1DatabaseName ?? `${m.d1DatabaseName}-hot-cache`,
+            }),
+          }
+        : {}),
       VERDICTS_STREAM: bindings.pipeline({
         streamId: m.verdictsStreamId,
       }),
@@ -41,6 +49,11 @@ export default defineConfig({
       }),
       ACCESS_TEAM_DOMAIN: bindings.text(m.accessTeamDomain),
       ACCESS_AUD: bindings.text(m.dashboardAccessAud),
+      ...(m.allowedEmailDomain
+        ? {
+            ALLOWED_EMAIL_DOMAIN: bindings.text(m.allowedEmailDomain),
+          }
+        : {}),
       ACCOUNT_ID: bindings.text(m.accountId),
       BASIN_BUCKET: bindings.text(m.r2Bucket),
     },

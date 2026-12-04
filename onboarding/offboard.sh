@@ -43,7 +43,21 @@ cf_api GET "/accounts/${TARGET_ACCOUNT_ID}/logpush/jobs" | jq -c '.result[]? | s
   echo "    [removed] account logpush job ${jname} (${jid})"
 done
 
-cf_api GET "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50" | jq -c '.result[]?' | while read -r z; do
+fetch_all_active_zones() {
+  local page=1 total_pages=1 combined='[]' page_json
+  while [[ "$page" -le "$total_pages" ]]; do
+    page_json="$(cf_api GET "/zones?account.id=${TARGET_ACCOUNT_ID}&status=active&per_page=50&page=${page}")"
+    if [[ "$(echo "$page_json" | jq -r '.success')" != "true" ]]; then
+      break
+    fi
+    combined="$(jq -cn --argjson acc "$combined" --argjson cur "$(echo "$page_json" | jq '.result // []')" '$acc + $cur')"
+    total_pages="$(echo "$page_json" | jq -r '.result_info.total_pages // 1')"
+    page=$((page + 1))
+  done
+  echo "$combined"
+}
+
+fetch_all_active_zones | jq -c '.[]?' | while read -r z; do
   zid="$(echo "$z" | jq -r '.id')"
   zname="$(echo "$z" | jq -r '.name')"
   cf_api GET "/zones/${zid}/logpush/jobs" | jq -c '.result[]? | select(.name | startswith("waf-analyzer-"))' | while read -r job; do

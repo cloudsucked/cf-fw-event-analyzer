@@ -1,13 +1,78 @@
-import { recordWorkerError } from "@firewall-analyzer/shared";
+import {
+  chunkedDelete,
+  d1ReadSession,
+  recordWorkerError,
+  resolveHotCacheDb,
+} from "@firewall-analyzer/shared";
 import { extractAccessJwt, verifyAccessJwt, type VerifiedAccessIdentity } from "./access-auth";
 import type { AdminEnv } from "./env";
 import { buildOnboardingZip } from "./onboarding-bundle";
 import {
+  type AdminHealthPayload,
+  type TelemetryWindow,
   collectAdminHealth,
   dispatchAlertWebhook,
   parseTelemetryWindow,
   syncAccountNamesFromCloudflare,
 } from "./telemetry";
+
+const HEALTH_CACHE_TTL_SECONDS = 60;
+const isolateHealthCache = new Map<string, { expiresAt: number; payload: AdminHealthPayload }>();
+
+export function clearAdminHealthCache(): void {
+  isolateHealthCache.clear();
+}
+
+async function getCachedAdminHealth(
+  env: AdminEnv,
+  window: TelemetryWindow,
+  bypassCache = false,
+): Promise<{ payload: AdminHealthPayload; cacheStatus: "HIT_KV" | "HIT_MEM" | "MISS" }> {
+  const cacheKey = `admin-health:v1:${env.ACCOUNT_ID}:${window}`;
+  const now = Date.now();
+
+  if (!bypassCache) {
+    // 1. Check isolate memory cache first (sub-ms)
+    const mem = isolateHealthCache.get(cacheKey);
+    if (mem && mem.expiresAt > now) {
+      return { payload: mem.payload, cacheStatus: "HIT_MEM" };
+    }
+
+    // 2. Check optional cross-POP KV cache (`ADMIN_CACHE`) if bound
+    if (env.ADMIN_CACHE) {
+      try {
+        const kvVal = await env.ADMIN_CACHE.get<AdminHealthPayload>(cacheKey, "json");
+        if (kvVal) {
+          isolateHealthCache.set(cacheKey, {
+            expiresAt: now + HEALTH_CACHE_TTL_SECONDS * 1000,
+            payload: kvVal,
+          });
+          return { payload: kvVal, cacheStatus: "HIT_KV" };
+        }
+      } catch (err) {
+        console.warn("ADMIN_CACHE KV get failed (non-fatal):", err);
+      }
+    }
+  }
+
+  const payload = await collectAdminHealth(env, window);
+  isolateHealthCache.set(cacheKey, {
+    expiresAt: now + HEALTH_CACHE_TTL_SECONDS * 1000,
+    payload,
+  });
+
+  if (env.ADMIN_CACHE) {
+    try {
+      await env.ADMIN_CACHE.put(cacheKey, JSON.stringify(payload), {
+        expirationTtl: HEALTH_CACHE_TTL_SECONDS,
+      });
+    } catch (err) {
+      console.warn("ADMIN_CACHE KV put failed (non-fatal):", err);
+    }
+  }
+
+  return { payload, cacheStatus: "MISS" };
+}
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -37,6 +102,7 @@ async function authenticateAdmin(
   const verified = await verifyAccessJwt(token, {
     teamDomain: env.ACCESS_TEAM_DOMAIN,
     expectedAud: env.ACCESS_AUD,
+    allowedEmailDomain: env.ALLOWED_EMAIL_DOMAIN?.trim() || undefined,
   });
   if (!verified.ok) {
     return {
@@ -102,23 +168,26 @@ export default {
         });
       }
 
-      // 2. Aggregated live System Health & Ops Telemetry
+      // 2. Aggregated live System Health & Ops Telemetry (60s cached to protect CF API & Basin SQL)
       if (url.pathname === "/api/health" && request.method === "GET") {
         const window = parseTelemetryWindow(url.searchParams.get("window"));
-        const payload = await collectAdminHealth(env, window);
-        return jsonResponse({ ok: true, data: payload });
+        const bypassCache = url.searchParams.get("refresh") === "1";
+        const { payload, cacheStatus } = await getCachedAdminHealth(env, window, bypassCache);
+        return jsonResponse({ ok: true, data: payload }, 200, {
+          "x-admin-health-cache": cacheStatus,
+        });
       }
 
-      // 3. Download Customer Onboarding Package (.zip) with opt-out INGEST_SECRET pre-fill
+      // 3. Download Customer Onboarding Package (.zip) — opt-in INGEST_SECRET pre-fill (server defaults to false)
       if (url.pathname === "/api/onboarding/download" && request.method === "POST") {
-        let includeSecret = true;
+        let includeSecret = false;
         try {
           const body = (await request.json()) as { includeSecret?: unknown };
           if (typeof body.includeSecret === "boolean") {
             includeSecret = body.includeSecret;
           }
         } catch {
-          // Default to includeSecret=true (opt-out checkbox behavior)
+          // Safer default: require explicit `{ includeSecret: true }` to embed shared secret
         }
 
         let ingestSecret: string | undefined;
@@ -126,11 +195,19 @@ export default {
           ingestSecret = await env.LOGPUSH_INGEST_SECRET.get();
         }
 
+        let adminHost: string | undefined;
+        try {
+          adminHost = env.ADMIN_URL ? new URL(env.ADMIN_URL).host : url.host;
+        } catch {
+          adminHost = url.host;
+        }
+
         const zip = buildOnboardingZip({
           includeSecret,
           ingestEndpoint: env.INGEST_URL,
           hpkePublicKey: env.HPKE_PUBLIC_KEY,
           ingestSecret,
+          adminHost,
         });
 
         await writeAuditLog(
@@ -167,14 +244,18 @@ export default {
         return jsonResponse({ ok: true, workflowId: result.workflowId });
       }
 
-      // 5. Ops Action: Re-judge up to 25 pending/undecided incidents (Workers RPC)
+      // 5. Ops Action: Re-judge up to 25 genuinely pending/undecided incidents (excludes analyst overrides)
       if (url.pathname === "/api/ops/rejudge-pending" && request.method === "POST") {
-        const pending = await env.OPS_DB.prepare(
-          `SELECT incident_id FROM incidents
-           WHERE status != 'decided' OR verdict IS NULL
-           ORDER BY last_seen_ts DESC
-           LIMIT 25`,
-        ).all<{ incident_id: string }>();
+        const opsRead = d1ReadSession(env.OPS_DB);
+        const pending = await opsRead
+          .prepare(
+            `SELECT incident_id FROM incidents
+             WHERE (status = 'pending' OR verdict IS NULL)
+               AND COALESCE(decision_source, '') != 'analyst_override'
+             ORDER BY last_seen_ts DESC
+             LIMIT 25`,
+          )
+          .all<{ incident_id: string }>();
 
         const ids = (pending.results ?? []).map((r) => r.incident_id);
         let triggered = 0;
@@ -194,16 +275,41 @@ export default {
         return jsonResponse({ ok: true, found: ids.length, triggered });
       }
 
-      // 6. Ops Action: Prune expired D1 hot-window rows immediately
+      // 6. Ops Action: Prune expired D1 hot-window rows immediately (chunked for D1 30s safety)
       if (url.pathname === "/api/ops/prune-d1" && request.method === "POST") {
         const nowSec = Math.floor(Date.now() / 1000);
-        const results = await env.OPS_DB.batch([
-          env.OPS_DB.prepare("DELETE FROM hot_ray_context WHERE expires_at < ?1").bind(nowSec),
-          env.OPS_DB.prepare("DELETE FROM hot_canary_ips WHERE expires_at < ?1").bind(nowSec),
-          env.OPS_DB.prepare("DELETE FROM ingest_metrics_1m WHERE expires_at < ?1").bind(nowSec),
-          env.OPS_DB.prepare("DELETE FROM ai_metrics_1m WHERE expires_at < ?1").bind(nowSec),
+        const hotCacheDb = resolveHotCacheDb(env);
+        const [rayDel, canaryDel, ingestDel, aiDel] = await Promise.all([
+          chunkedDelete(
+            hotCacheDb,
+            "DELETE FROM hot_ray_context WHERE rowid IN (SELECT rowid FROM hot_ray_context WHERE expires_at < ?1 LIMIT 2000)",
+            [nowSec],
+            2000,
+            10,
+          ),
+          chunkedDelete(
+            hotCacheDb,
+            "DELETE FROM hot_canary_ips WHERE rowid IN (SELECT rowid FROM hot_canary_ips WHERE expires_at < ?1 LIMIT 2000)",
+            [nowSec],
+            2000,
+            10,
+          ),
+          chunkedDelete(
+            env.OPS_DB,
+            "DELETE FROM ingest_metrics_1m WHERE rowid IN (SELECT rowid FROM ingest_metrics_1m WHERE expires_at < ?1 LIMIT 2000)",
+            [nowSec],
+            2000,
+            10,
+          ),
+          chunkedDelete(
+            env.OPS_DB,
+            "DELETE FROM ai_metrics_1m WHERE rowid IN (SELECT rowid FROM ai_metrics_1m WHERE expires_at < ?1 LIMIT 2000)",
+            [nowSec],
+            2000,
+            10,
+          ),
         ]);
-        const changes = results.reduce((acc, r) => acc + (r.meta?.changes ?? 0), 0);
+        const changes = rayDel + canaryDel + ingestDel + aiDel;
         await writeAuditLog(env.OPS_DB, email, "ops_prune_d1", { deletedRows: changes });
         return jsonResponse({ ok: true, deletedRows: changes });
       }
@@ -304,29 +410,38 @@ export default {
         )
           .bind(accountId, accountName, nowIso)
           .run();
-        await writeAuditLog(env.OPS_DB, email, "ops_set_account_name", {
+        clearAdminHealthCache();
+        await writeAuditLog(
+          env.OPS_DB,
+          email,
+          "ops_set_account_name",
+          {
+            accountId,
+            accountName,
+          },
           accountId,
-          accountName,
-        }, accountId);
+        );
         return jsonResponse({ ok: true, accountId, accountName });
       }
 
       return jsonResponse({ ok: false, error: "Not found" }, 404);
     } catch (err) {
+      const rayId = request.headers.get("cf-ray");
       console.error("waf-analyzer-admin unhandled error:", err);
       await recordWorkerError(env.OPS_DB, {
         worker: "waf-analyzer-admin",
         stage: "api_fetch",
         route: new URL(request.url).pathname,
         httpStatus: 500,
-        rayId: request.headers.get("cf-ray"),
+        rayId,
         error: err,
         recovered: false,
       });
       return jsonResponse(
         {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: "Internal admin error",
+          ...(rayId ? { rayId } : {}),
         },
         500,
       );

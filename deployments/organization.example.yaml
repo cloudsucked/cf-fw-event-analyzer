@@ -29,6 +29,18 @@ central_account:
   dashboard_access_aud: "<DASHBOARD_ACCESS_AUD>"
   admin_access_aud: "<ADMIN_ACCESS_AUD>"
   hpke_public_key: "<HPKE_X25519_PUBLIC_KEY_B64>"
+  # Level-2 scale isolation for 1,500+ zones (dedicated D1 hot-cache, cross-POP KV health cache, Analytics Engine):
+  hot_cache_d1_database_id: "<HOT_CACHE_D1_DATABASE_ID>"
+  hot_cache_d1_database_name: "waf-analyzer-hot-cache-prod"
+  admin_cache_kv_id: "<ADMIN_CACHE_KV_ID>"
+  analytics_engine_dataset: "waf_analyzer_telemetry_prod"
+  allowed_email_domain: "secops.example.com"
+
+scaling:
+  workflow_concurrency_limit: 40
+  queue_max_concurrency: 15
+  worker_cpu_ms: 180000
+  max_workflows_per_batch: 100
 
 features:
   http_filter_mode: "security_first"

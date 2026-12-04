@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("cloudflare:workers", () => ({
+  WorkflowEntrypoint: class WorkflowEntrypoint {},
+  WorkerEntrypoint: class WorkerEntrypoint {},
+}));
 import {
   combineSignals,
   computeEmpiricalBayesPrior,
@@ -419,8 +424,9 @@ describe("6-Group Deterministic Judges & Workers AI Gating", () => {
     expect(envClusters[0].eventCount).toBe(2);
   });
 
-  it("writes incidents before population_baseline and computes exact COUNT(DISTINCT client_ip)", async () => {
+  it("upserts incidents with canonical path_template and skips legacy population_baseline writes", async () => {
     const preparedSql: string[] = [];
+    const boundStmts: Array<{ sql: string; args: unknown[] }> = [];
     const batchOrder: string[][] = [];
 
     const mockDb = {
@@ -432,10 +438,13 @@ describe("6-Group Deterministic Judges & Workers AI Gating", () => {
             ? "population_baseline"
             : "query";
         return {
-          bind: vi.fn(() => ({
-            tag,
-            all: vi.fn(async () => ({ results: [] })),
-          })),
+          bind: vi.fn((...args: unknown[]) => {
+            boundStmts.push({ sql, args });
+            return {
+              tag,
+              all: vi.fn(async () => ({ results: [] })),
+            };
+          }),
         };
       }),
       batch: vi.fn(async (stmts: Array<{ tag: string }>) => {
@@ -454,17 +463,85 @@ describe("6-Group Deterministic Judges & Workers AI Gating", () => {
         source: "firewallManaged",
         rule_id: "rule-sqli",
         client_ip: "198.51.100.5",
-        path_template: "/api/search",
+        path_template: "/config/.env.bak",
       },
     ]);
 
     await upsertClustersAndBaseline(mockDb, clusters);
 
-    const popSql = preparedSql.find((s) => s.includes("INSERT INTO population_baseline"))!;
-    expect(popSql).toContain("COUNT(DISTINCT client_ip)");
-    expect(popSql).not.toContain("population_baseline.distinct_ip_count + excluded.distinct_ip_count");
-    // Incident upserts must commit before population_baseline subquery reads them
-    expect(batchOrder).toEqual([["incidents"], ["population_baseline"]]);
+    // No dead population_baseline writes
+    expect(preparedSql.some((s) => s.includes("INSERT INTO population_baseline"))).toBe(false);
+    expect(batchOrder).toEqual([["incidents"]]);
+    // Normalized canonical path_template is persisted to D1
+    const incidentInsert = boundStmts.find((s) => s.sql.includes("INSERT INTO incidents"));
+    expect(incidentInsert?.args).toContain("/:any/.env");
+  });
+
+  it("IncidentJudgementWorkflow short-circuits analyst_override incidents without overwriting D1 or emitting to Basin", async () => {
+    const { IncidentJudgementWorkflow } = await import("../src/workflows/incident-judgement");
+    const verdictsSent: unknown[] = [];
+    const d1Writes: string[] = [];
+
+    const mockEnv = {
+      OPS_DB: {
+        prepare: vi.fn((sql: string) => ({
+          bind: vi.fn(() => ({
+            first: vi.fn(async () => {
+              if (sql.includes("FROM incidents WHERE incident_id")) {
+                return {
+                  incident_id: "inc-override-1",
+                  account_id: "acct-1",
+                  zone_name: "app.example.com",
+                  rule_id: "rule-1",
+                  decision_source: "analyst_override",
+                  verdict: "FALSE_POSITIVE",
+                };
+              }
+              return null;
+            }),
+            all: vi.fn(async () => ({ results: [] })),
+            run: vi.fn(async () => {
+              d1Writes.push(sql);
+              return { meta: { changes: 0 } };
+            }),
+          })),
+        })),
+        batch: vi.fn(async () => {
+          d1Writes.push("batch");
+          return [];
+        }),
+      },
+      VERDICTS_STREAM: {
+        send: vi.fn(async (rows: unknown[]) => {
+          verdictsSent.push(...rows);
+        }),
+      },
+      AI: { run: vi.fn() },
+      ACCOUNT_ID: "acct-1",
+    };
+
+    const wf = Object.create(IncidentJudgementWorkflow.prototype) as InstanceType<
+      typeof IncidentJudgementWorkflow
+    >;
+    (wf as unknown as { env: typeof mockEnv }).env = mockEnv;
+
+    const mockStep = {
+      sleep: vi.fn(async () => undefined),
+      do: vi.fn(async (_name: string, _optsOrFn: unknown, maybeFn?: () => Promise<unknown>) => {
+        const fn = typeof _optsOrFn === "function" ? (_optsOrFn as () => Promise<unknown>) : maybeFn!;
+        return fn();
+      }),
+    };
+
+    const result = await wf.run(
+      { payload: { incidentId: "inc-override-1", forceAi: true } } as never,
+      mockStep as never,
+    );
+
+    expect(result).toBeNull();
+    expect(verdictsSent).toHaveLength(0);
+    expect(d1Writes).toHaveLength(0);
+    expect(mockEnv.AI.run).not.toHaveBeenCalled();
   });
 
   it("derives OWASP 949110 prior from owasp_breakdown_json PL3/PL4 contributions and shrinks on path overrides", () => {
